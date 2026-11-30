@@ -21,6 +21,19 @@ pub struct ItemStatusEvent {
 /// `ItemStatusEvent::reason` for an item stopped by the daily upload limit.
 pub const REASON_LIMIT: &str = "limit";
 
+/// A preparing item waiting for an account to come off its daily limit; it
+/// carries on by itself.
+pub const REASON_LIMIT_WAIT: &str = "limit_wait";
+
+/// An uploading item being compared with Drive by checksum.
+pub const REASON_VERIFYING: &str = "verifying";
+
+/// A done item whose every file matched Drive's checksum.
+pub const REASON_VERIFIED: &str = "verified";
+
+/// A done item the check could not vouch for; the message says why.
+pub const REASON_UNVERIFIED: &str = "unverified";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProgressEvent {

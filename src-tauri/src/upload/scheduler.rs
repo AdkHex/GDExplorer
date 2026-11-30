@@ -44,16 +44,28 @@ impl UploadControlHandle {
 /// Cancellation is not a failure, so it is reported separately.
 pub const CANCELED: &str = "Upload canceled";
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItemInput {
     pub id: String,
+    /// A local path, or `drive:<ID>` for a copy from a Drive link.
     pub path: String,
+    /// `file`, `folder`, or `drive` (a copy from a Drive link).
     pub kind: String,
     /// Drive folder this item uploads into. Carried per item so one run can
     /// fan out to several destinations; the frontend falls back to the global
     /// destination when a row has none of its own.
     pub destination_folder_id: String,
+    /// For a copy from a Drive link: what the source is called, which names
+    /// the copy.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// For a copy from a Drive link: whether the source is a folder.
+    #[serde(default)]
+    pub source_is_folder: Option<bool>,
+    /// For a copy from an older link-shared item: its resource key.
+    #[serde(default)]
+    pub resource_key: Option<String>,
 }
 
 /// Running totals for the job.

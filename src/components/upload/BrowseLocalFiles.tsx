@@ -4,8 +4,11 @@ import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
 import {
-  toFailureReason,
+  claimFreshLaunch,
+  itemDisplayName,
+  toStatusReason,
   useLocalUploadQueue,
+  type DriveSource,
   type UploadItemSnapshot,
 } from '@/store/local-upload-queue-store'
 import { useUploadDestinationStore } from '@/store/upload-destination-store'
@@ -13,10 +16,10 @@ import { useTransferUiStore } from '@/store/transfer-ui-store'
 import { useUploadHistory } from '@/store/upload-history-store'
 import { useUIStore } from '@/store/ui-store'
 import { TransferTable } from '@/components/transfers/TransferTable'
+import { DriveLinkDialog } from '@/components/upload/DriveLinkDialog'
 import { toast } from 'sonner'
 import { logger } from '@/lib/logger'
 import { notifyIfUnfocused, playCompletionSound } from '@/lib/notifications'
-import { getPathName } from '@/lib/utils'
 import { usePreferences } from '@/services/preferences'
 
 function normalizeSelection(
@@ -52,6 +55,8 @@ export function BrowseLocalFiles() {
     resetStaleUploadState,
     recordUploadDestination,
     applySnapshot,
+    addDriveItems,
+    markInterrupted,
     remove: removeItem,
   } = useLocalUploadQueue()
   const recordFileProgress = useTransferUiStore(s => s.recordFileProgress)
@@ -69,6 +74,11 @@ export function BrowseLocalFiles() {
   const [isDropActive, setIsDropActive] = useState(false)
   // Set only while Start is checking destinations and handing items over.
   const [isStarting, setIsStarting] = useState(false)
+  const [driveLinksOpen, setDriveLinksOpen] = useState(false)
+  // Rows a quit or restart cut off, when the app has just started; resumed
+  // by themselves if the user asked for that in Preferences.
+  const [interruptedAtLaunch, setInterruptedAtLaunch] = useState<string[]>([])
+  const autoResumedRef = useRef(false)
   // Derived from the rows rather than kept as a flag: the flag was cleared
   // when a second Start failed its checks, which disabled Pause for the
   // uploads still running from the first, and a reload reset it outright.
@@ -141,14 +151,28 @@ export function BrowseLocalFiles() {
           status,
           message ?? null,
           saEmail ?? null,
-          toFailureReason(reason)
+          toStatusReason(reason)
         )
 
         if (status === 'done' && finished) {
+          const isDrive = finished.kind === 'drive'
           useUploadHistory.getState().record({
-            name: getPathName(finished.path),
+            name: itemDisplayName(finished),
             path: finished.path,
-            kind: finished.kind,
+            kind: (
+              isDrive
+                ? finished.sourceIsFolder !== false
+                : finished.kind === 'folder'
+            )
+              ? 'folder'
+              : 'file',
+            driveSource: isDrive
+              ? {
+                  id: finished.path.replace(/^drive:/, ''),
+                  isFolder: finished.sourceIsFolder !== false,
+                  resourceKey: finished.resourceKey ?? null,
+                }
+              : null,
             totalBytes: finished.totalBytes ?? null,
             // Where it actually went; the sidebar may point elsewhere later.
             destinationFolderId:
@@ -273,6 +297,11 @@ export function BrowseLocalFiles() {
 
     setup()
       .then(async () => {
+        // On a fresh launch nothing runs yet, so rows that were uploading
+        // when the app closed are put back to queued and offered for resume.
+        if (claimFreshLaunch()) {
+          setInterruptedAtLaunch(markInterrupted())
+        }
         // Listening first, then asking, so nothing that happens in between
         // is missed. After a reload this brings every row up to date with
         // the uploads that kept running while the window reloaded.
@@ -294,6 +323,7 @@ export function BrowseLocalFiles() {
     }
   }, [
     applySnapshot,
+    markInterrupted,
     recordFileList,
     recordFileProgress,
     recordItemSpeed,
@@ -454,6 +484,21 @@ export function BrowseLocalFiles() {
     }
   }
 
+  // Start what a quit or restart interrupted, once, if Preferences asks for
+  // it; otherwise the list offers a Resume button for those rows.
+  const handleStartSelectedRef = useRef(handleStartSelected)
+  useEffect(() => {
+    handleStartSelectedRef.current = handleStartSelected
+  })
+  useEffect(() => {
+    if (autoResumedRef.current || interruptedAtLaunch.length === 0) return
+    if (!preferences) return
+    autoResumedRef.current = true
+    if (preferences.resumeInterruptedOnLaunch) {
+      void handleStartSelectedRef.current(interruptedAtLaunch)
+    }
+  }, [interruptedAtLaunch, preferences])
+
   const startItems = async (
     resolved: { item: (typeof items)[number]; destination: string | null }[],
     globalDestination: string | null
@@ -461,7 +506,7 @@ export function BrowseLocalFiles() {
     // A retry after the daily limit has to be allowed to use the accounts
     // that hit it: only the user knows the limit has lifted, or that accounts
     // were added.
-    if (resolved.some(({ item }) => item.failureReason === 'limit')) {
+    if (resolved.some(({ item }) => item.statusReason === 'limit')) {
       try {
         await invoke<number>('reset_account_limits')
       } catch (error) {
@@ -512,6 +557,11 @@ export function BrowseLocalFiles() {
             path: item.path,
             kind: item.kind,
             destinationFolderId: destination,
+            name: item.kind === 'drive' ? (item.name ?? null) : null,
+            sourceIsFolder:
+              item.kind === 'drive' ? (item.sourceIsFolder ?? null) : null,
+            resourceKey:
+              item.kind === 'drive' ? (item.resourceKey ?? null) : null,
           })),
           destinationFolderId: globalDestination ?? '',
         },
@@ -621,7 +671,24 @@ export function BrowseLocalFiles() {
           onRemoveSelected={handleRemoveSelected}
           onRestartSelected={handleRestartSelected}
           onResetLimits={handleResetLimits}
+          onAddDriveLinks={() => setDriveLinksOpen(true)}
           isUploading={isUploading}
+        />
+        <DriveLinkDialog
+          open={driveLinksOpen}
+          onOpenChange={setDriveLinksOpen}
+          onAdd={(sources: DriveSource[]) => {
+            const before = useLocalUploadQueue.getState().items.length
+            addDriveItems(sources)
+            const added = useLocalUploadQueue.getState().items.length - before
+            if (added > 0) {
+              toast.success(
+                `Added ${added} Drive ${added === 1 ? 'copy' : 'copies'} to the queue`
+              )
+            } else {
+              toast.message('Already in the queue')
+            }
+          }}
         />
       </div>
     </div>

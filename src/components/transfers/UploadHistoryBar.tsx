@@ -61,8 +61,9 @@ async function resolveEntryUrl(entry: UploadHistoryEntry): Promise<string> {
   if (!entry.destinationFolderId) {
     throw new Error('This upload has no recorded destination folder.')
   }
+  // A Drive copy is found in its destination by name; its path is an ID.
   const links = await resolveItemLinks(
-    entry.path,
+    entry.driveSource ? entry.name : entry.path,
     entry.kind,
     entry.destinationFolderId
   )

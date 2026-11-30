@@ -1,7 +1,10 @@
 use crate::upload::account_limits;
+use crate::upload::account_usage;
+use crate::upload::drive_api;
 use crate::upload::events::{
     self, CompletedEvent, FileListEntry, FileListEvent, FileProgressEvent, ItemStatusEvent,
-    ProgressEvent, Summary, REASON_LIMIT,
+    ProgressEvent, Summary, REASON_LIMIT, REASON_LIMIT_WAIT, REASON_UNVERIFIED, REASON_VERIFIED,
+    REASON_VERIFYING,
 };
 use crate::upload::memory::{self, MemoryBudget};
 use crate::upload::scheduler::{
@@ -43,6 +46,10 @@ pub struct RclonePreferences {
     /// A process moving at this many bytes per second or faster is never
     /// restarted for crawling; zero turns those restarts off. See `speed_watch`.
     pub restart_slow_below_bytes_per_sec: f64,
+    /// Wait for an account to free up when every one is at its daily limit.
+    pub auto_resume_after_limit: bool,
+    /// Check each finished item against Drive by checksum.
+    pub verify_uploads: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +74,14 @@ struct Job {
     /// Whether a crawling process may be restarted at all (the user can turn
     /// it off).
     auto_restart: bool,
+    /// Whether an item waits for an account to free up when every one is at
+    /// its daily limit, instead of stopping there.
+    auto_resume: bool,
+    /// Whether a finished item is checked against Drive by checksum.
+    verify: bool,
+    /// Items whose next run compares checksums, after a check found files
+    /// that differ. See `finish_item`.
+    checksum_items: std::sync::Mutex<HashSet<String>>,
     /// Items accepted but not finished; a small job has accounts to spare for
     /// racing them, see `run_on_best_account`.
     tallies: Arc<JobTallies>,
@@ -285,10 +300,12 @@ pub async fn run_rclone_job(
     );
 
     let floor = prefs.restart_slow_below_bytes_per_sec;
+    account_usage::load(&app);
     let watch = SpeedWatch::with_absolute_floor(floor);
     let record = speed_record::load(&app);
     watch.seed_link_record(record.best_bytes_per_sec);
     watch.seed_process_record(record.best_process_bytes_per_sec);
+    let (auto_resume, verify) = (prefs.auto_resume_after_limit, prefs.verify_uploads);
     let job = Arc::new(Job {
         app: app.clone(),
         control: control.clone(),
@@ -297,6 +314,9 @@ pub async fn run_rclone_job(
         sa_tick: Arc::new(AtomicU64::new(0)),
         watch: Arc::new(watch),
         auto_restart: floor > 0.0,
+        auto_resume,
+        verify,
+        checksum_items: std::sync::Mutex::new(HashSet::new()),
         tallies: tallies.clone(),
         folder_lock: Mutex::new(()),
         memory,
@@ -325,6 +345,11 @@ pub async fn run_rclone_job(
                 let Some(item) = item else { break };
 
                 let result = run_rclone_for_item(&job, &item, fanout).await;
+                job.checksum_items
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&item.id);
+                account_usage::flush();
 
                 match result {
                     Ok(()) => {
@@ -409,7 +434,7 @@ async fn run_rclone_for_item(
     item: &QueueItemInput,
     max_fanout: usize,
 ) -> Result<(), String> {
-    let (app, control, prefs) = (&job.app, &job.control, &job.prefs);
+    let (app, prefs) = (&job.app, &job.prefs);
     let files = collect_file_list(item);
     let total_bytes: u64 = files
         .as_deref()
@@ -431,7 +456,15 @@ async fn run_rclone_for_item(
     // `plan_folder_fanout`) keeps the single-process path.
     if item.kind == "folder" {
         if let Some(groups) = plan_folder_fanout(prefs, item, files.as_deref(), max_fanout).await {
-            return run_folder_fanout(job, item, groups).await;
+            let root_id = run_folder_fanout(job, item, groups).await?;
+            return match finish_item(job, item, &root_id, false).await? {
+                Finish::Done => Ok(()),
+                // One pass of a single process comparing checksums puts right
+                // whatever the check found; it is checked again after.
+                Finish::Repair => {
+                    run_direct(job, item, false, total_bytes, Some(root_id), true).await
+                }
+            };
         }
     }
 
@@ -451,18 +484,35 @@ async fn run_rclone_for_item(
         None => Vec::new(),
     };
     let raceable = raceable(&relative, total_bytes);
+    run_direct(job, item, raceable, total_bytes, None, false).await
+}
 
-    // On Windows a pause stops the child process, so the item has to be run
-    // again when it resumes. rclone skips whatever already reached Drive, so
-    // re-running is safe. The same goes for a process restarted for crawling.
-    // On Unix without a restart the loop runs exactly once. Every run goes
-    // into the same Drive folder, found or created on the first.
-    let root_folder = tokio::sync::OnceCell::new();
+/// Runs an item as one rclone process at a time until it is done.
+///
+/// On Windows a pause stops the child process, so the item has to be run
+/// again when it resumes. rclone skips whatever already reached Drive, so
+/// re-running is safe. The same goes for a process restarted for crawling, on
+/// another account, or after a check found files that differ. Every run goes
+/// into the same Drive folder - `root_id` when the caller already has it,
+/// otherwise found or created on the first run.
+async fn run_direct(
+    job: &Arc<Job>,
+    item: &QueueItemInput,
+    raceable: bool,
+    total_bytes: u64,
+    root_id: Option<String>,
+    mut repaired: bool,
+) -> Result<(), String> {
+    let (app, control) = (&job.app, &job.control);
+    let root_folder = tokio::sync::OnceCell::new_with(root_id);
     let mut budget = RestartBudget::new();
     let mut crash_reruns = 0;
     // One carry across every run, so a rerun's progress picks up from what
     // the earlier runs already put in Drive instead of dropping to zero.
     let progress = ItemProgress::direct();
+    // A server-side copy has no flow to refresh, so it is never restarted for
+    // being slow.
+    let restartable = item.kind != "drive";
     loop {
         let should_pause = control.is_held(&item.id);
         let initial_status = if should_pause { "paused" } else { "uploading" };
@@ -479,20 +529,37 @@ async fn run_rclone_for_item(
         wait_if_paused(control, &item.id).await?;
         let root_id = root_folder
             .get_or_try_init(|| item_root_folder(job, item))
-            .await?;
+            .await?
+            .clone();
 
-        let may_restart = budget.starting() && job.auto_restart;
-        let (sa_path, result) = run_on_best_account(
+        let may_restart = budget.starting() && job.auto_restart && restartable;
+        let outcome = run_on_best_account(
             job,
             item,
             progress.clone(),
-            root_id,
+            &root_id,
             None,
             raceable,
             may_restart,
+            total_bytes,
         )
-        .await?;
+        .await;
+        let (sa_path, result) = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) if err == ALL_LIMITED && job.auto_resume => {
+                wait_for_allowance(job, item).await?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         match result {
+            Ok(()) => match finish_item(job, item, &root_id, repaired).await? {
+                Finish::Done => return Ok(()),
+                Finish::Repair => {
+                    repaired = true;
+                    progress.restarting().await;
+                }
+            },
             Err(err) if err == PAUSE_RESTART || err == LIMIT_HIT || err == SWITCH => {
                 progress.restarting().await;
             }
@@ -509,8 +576,297 @@ async fn run_rclone_for_item(
                 }
                 progress.restarting().await;
             }
-            other => return other,
+            Err(err) => return Err(err),
         }
+    }
+}
+
+/// What comes after an item's upload succeeded.
+enum Finish {
+    Done,
+    /// The check found files missing or different: run the upload once more,
+    /// comparing checksums, and check again.
+    Repair,
+}
+
+/// Checks a finished item against Drive (when the user has that on), then
+/// reports it done. After one repair a mismatch is a failure, so a file that
+/// keeps coming out different does not loop.
+async fn finish_item(
+    job: &Job,
+    item: &QueueItemInput,
+    root_id: &str,
+    repaired: bool,
+) -> Result<Finish, String> {
+    let done = |reason: Option<&str>, message: Option<String>| {
+        events::emit_status(
+            &job.app,
+            ItemStatusEvent {
+                item_id: item.id.clone(),
+                path: item.path.clone(),
+                kind: item.kind.clone(),
+                status: "done".to_string(),
+                message,
+                sa_email: None,
+                reason: reason.map(str::to_string),
+            },
+        );
+    };
+    if !job.verify {
+        done(None, None);
+        return Ok(Finish::Done);
+    }
+    events::emit_status(
+        &job.app,
+        ItemStatusEvent {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            kind: item.kind.clone(),
+            status: "uploading".to_string(),
+            message: Some("Comparing checksums with Drive".to_string()),
+            sa_email: None,
+            reason: Some(REASON_VERIFYING.to_string()),
+        },
+    );
+    match verify_item(job, item, root_id).await? {
+        Check::Matched => {
+            log::info!(target: "rclone", "upload.verified id={}", item.id);
+            done(Some(REASON_VERIFIED), None);
+            Ok(Finish::Done)
+        }
+        Check::NotChecked(why) => {
+            log::warn!(target: "rclone", "upload.unverified id={} why={why}", item.id);
+            done(Some(REASON_UNVERIFIED), Some(why));
+            Ok(Finish::Done)
+        }
+        Check::Differs(summary) if !repaired => {
+            log::warn!(
+                target: "rclone",
+                "upload.verify_mismatch id={} {summary} - uploading again with checksums",
+                item.id
+            );
+            job.checksum_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(item.id.clone());
+            Ok(Finish::Repair)
+        }
+        Check::Differs(summary) => Err(format!(
+            "Checksum verification failed even after uploading again: {summary}"
+        )),
+    }
+}
+
+/// What checking an item against Drive found.
+#[derive(Debug, PartialEq, Eq)]
+enum Check {
+    /// Every file is in Drive with the same checksum.
+    Matched,
+    /// Files missing from Drive or different there, summarised.
+    Differs(String),
+    /// The check could not say, and why. The upload itself succeeded.
+    NotChecked(String),
+}
+
+/// Compares the item with what reached Drive, by MD5: `rclone check
+/// --one-way`, which hashes the local files and reads Drive's own checksums,
+/// so nothing is downloaded. A copy from a Drive link compares the two Drive
+/// folders the same way.
+async fn verify_item(job: &Job, item: &QueueItemInput, root_id: &str) -> Result<Check, String> {
+    if item.kind == "drive" && item.source_is_folder == Some(false) {
+        // `backend copyid` has no counterpart in `check`; Drive copies a file
+        // server-side byte for byte.
+        return Ok(Check::Matched);
+    }
+    let (sa_path, _) =
+        select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Metadata).await?;
+    let source = if item.kind == "drive" {
+        drive_source_remote(&job.prefs, item)
+    } else {
+        item.path.clone()
+    };
+    let mut args = vec![
+        "check".to_string(),
+        source,
+        format!("{}:", job.prefs.remote_name),
+        "--drive-root-folder-id".to_string(),
+        root_id.to_string(),
+        "--one-way".to_string(),
+        "--combined".to_string(),
+        "-".to_string(),
+        "--checkers".to_string(),
+        job.prefs.checkers.to_string(),
+        "--drive-service-account-file".to_string(),
+        sa_path.to_string_lossy().to_string(),
+        "--log-level".to_string(),
+        "NOTICE".to_string(),
+    ];
+    // A single file sits directly in the destination, so the check need not
+    // walk everything else that is in there.
+    if item.kind == "file" {
+        args.push("--max-depth".to_string());
+        args.push("1".to_string());
+    }
+    args.extend(exclude_args(&job.prefs));
+
+    let admitted = job
+        .memory
+        .admit(
+            memory::SMALL_PROCESS_MIB,
+            || job.control.is_canceled(),
+            |_| {},
+        )
+        .await;
+    let Some(_memory) = admitted else {
+        return Err(CANCELED.to_string());
+    };
+    log::info!(target: "rclone", "upload.verify id={} args={:?}", item.id, args);
+    let child = build_rclone_command(&job.prefs.rclone_path, &args)
+        .spawn()
+        .map_err(|e| format!("Failed to start rclone: {e}"))?;
+    // Hashing a big folder takes a while; a cancel drops the wait, and the
+    // child with it (`kill_on_drop`).
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let output = loop {
+        tokio::select! {
+            done = &mut output => break done.map_err(|e| format!("Failed to run rclone: {e}"))?,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                if job.control.is_canceled() {
+                    return Err(CANCELED.to_string());
+                }
+            }
+        }
+    };
+    Ok(interpret_check(&output))
+}
+
+/// Reads `rclone check --combined -`: one line per file, `=` same, `*`
+/// different, `+` only on this side (missing from Drive), `!` unreadable.
+fn interpret_check(output: &std::process::Output) -> Check {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (mut differ, mut missing, mut unreadable) = (Vec::new(), Vec::new(), 0_usize);
+    for line in stdout.lines() {
+        if let Some(path) = line.strip_prefix("* ") {
+            differ.push(path.to_string());
+        } else if let Some(path) = line.strip_prefix("+ ") {
+            missing.push(path.to_string());
+        } else if line.starts_with("! ") {
+            unreadable += 1;
+        }
+    }
+    let sample = |paths: &[String]| {
+        let shown: Vec<&str> = paths.iter().take(3).map(String::as_str).collect();
+        let more = paths.len().saturating_sub(shown.len());
+        if more > 0 {
+            format!("{} and {more} more", shown.join(", "))
+        } else {
+            shown.join(", ")
+        }
+    };
+    if !differ.is_empty() || !missing.is_empty() {
+        let mut parts = Vec::new();
+        if !differ.is_empty() {
+            parts.push(format!(
+                "{} different in Drive ({})",
+                differ.len(),
+                sample(&differ)
+            ));
+        }
+        if !missing.is_empty() {
+            parts.push(format!(
+                "{} missing from Drive ({})",
+                missing.len(),
+                sample(&missing)
+            ));
+        }
+        return Check::Differs(parts.join("; "));
+    }
+    if unreadable > 0 || !output.status.success() {
+        let detail = describe_command_failure(output);
+        return Check::NotChecked(if detail.is_empty() {
+            "Could not compare checksums with Drive.".to_string()
+        } else {
+            format!("Could not compare checksums with Drive: {detail}")
+        });
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("No common hash found") || stderr.contains("hashes could not be checked") {
+        return Check::NotChecked(
+            "Drive had no checksum to compare for some files, so only their sizes were compared."
+                .to_string(),
+        );
+    }
+    Check::Matched
+}
+
+/// Holds an item while every account is at its daily limit, saying when it
+/// will carry on, until one frees up - or the user clears the limits, or
+/// cancels.
+async fn wait_for_allowance(job: &Job, item: &QueueItemInput) -> Result<(), String> {
+    log::info!(target: "rclone", "upload.limit_wait id={}", item.id);
+    loop {
+        if job.control.is_canceled() {
+            return Err(CANCELED.to_string());
+        }
+        let soonest = {
+            let pool = job.sa_pool.lock().await;
+            if pool
+                .iter()
+                .any(|account| !account_limits::is_limited(&account.path))
+            {
+                log::info!(target: "rclone", "upload.limit_wait_over id={}", item.id);
+                return Ok(());
+            }
+            pool.iter()
+                .filter_map(|account| account_limits::limited_until(&account.path))
+                .min()
+        };
+        if job.control.is_held(&item.id) {
+            emit_item_status(&job.app, item, "paused", None, None);
+            wait_if_paused(&job.control, &item.id).await?;
+            continue;
+        }
+        let left = soonest
+            .map(|until| until.saturating_sub(unix_now()))
+            .unwrap_or(60);
+        events::emit_status(
+            &job.app,
+            ItemStatusEvent {
+                item_id: item.id.clone(),
+                path: item.path.clone(),
+                kind: item.kind.clone(),
+                status: "preparing".to_string(),
+                message: Some(format!(
+                    "Every service account has reached Google's daily upload limit. This carries on by itself in {}, when the first account frees up.",
+                    human_duration(left)
+                )),
+                sa_email: None,
+                reason: Some(REASON_LIMIT_WAIT.to_string()),
+            },
+        );
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(left.clamp(1, 15))) => {}
+            _ = account_limits::cleared().notified() => {}
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// "3 h 12 min", "12 min", "under a minute".
+fn human_duration(secs: u64) -> String {
+    let minutes = secs.div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "under a minute".to_string(),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
     }
 }
 
@@ -1077,7 +1433,7 @@ async fn plan_folder_fanout(
 /// account. Every attempt looks before it creates, so a folder an earlier
 /// attempt did make is found, not made twice.
 async fn item_root_folder(job: &Job, item: &QueueItemInput) -> Result<String, String> {
-    if item.kind != "folder" {
+    if !makes_own_folder(item) {
         return Ok(item.destination_folder_id.clone());
     }
     let _serial = job.folder_lock.lock().await;
@@ -1115,7 +1471,7 @@ async fn find_or_create_item_folder(job: &Job, item: &QueueItemInput) -> Result<
     // upload limit does for it.
     let (sa_path, _) =
         select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Metadata).await?;
-    let find = || find_child_folder(&job.prefs, &sa_path, &item.destination_folder_id, name);
+    let find = || find_child_folder(&job.prefs, &sa_path, &item.destination_folder_id, &name);
 
     if let Some(id) = find().await? {
         log::info!(target: "rclone", "upload.folder id={} existing={id}", item.id);
@@ -1182,13 +1538,13 @@ async fn create_remote_folder(
 ///
 /// Each group is its own rclone process with its own service account, so the
 /// folder is no longer limited to a single account's throughput. Progress is
-/// summed across groups and reported once; the item is marked done only after
-/// every group finishes.
+/// summed across groups and reported once. Returns the item's Drive folder once
+/// every group has finished; `finish_item` then reports it done.
 async fn run_folder_fanout(
     job: &Arc<Job>,
     item: &QueueItemInput,
     groups: Vec<(Vec<String>, u64)>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let (app, control) = (&job.app, &job.control);
     let group_count = groups.len();
 
@@ -1218,6 +1574,7 @@ async fn run_folder_fanout(
                 &root_id,
                 &files_from,
                 raceable,
+                group_bytes,
                 &aggregator,
             )
             .await;
@@ -1274,12 +1631,12 @@ async fn run_folder_fanout(
         "upload.done id={} status=ok groups={group_count}",
         item.id
     );
-    emit_item_status(app, item, "done", None, None);
-    Ok(())
+    Ok(root_id)
 }
 
 /// Runs one fan-out group to completion, running it again after a Windows
 /// pause or a restart for crawling the same way the single-process path does.
+#[allow(clippy::too_many_arguments)]
 async fn run_rclone_group(
     job: &Arc<Job>,
     item: &QueueItemInput,
@@ -1287,6 +1644,7 @@ async fn run_rclone_group(
     root_id: &str,
     files_from: &Path,
     raceable: bool,
+    group_bytes: u64,
     aggregator: &Arc<FolderAggregator>,
 ) -> Result<(), String> {
     let mut budget = RestartBudget::new();
@@ -1298,7 +1656,7 @@ async fn run_rclone_group(
             part,
         };
         let may_restart = budget.starting() && job.auto_restart;
-        let (sa_path, result) = run_on_best_account(
+        let outcome = run_on_best_account(
             job,
             item,
             progress,
@@ -1306,8 +1664,17 @@ async fn run_rclone_group(
             Some(files_from.to_path_buf()),
             raceable,
             may_restart,
+            group_bytes,
         )
-        .await?;
+        .await;
+        let (sa_path, result) = match outcome {
+            Ok(outcome) => outcome,
+            Err(err) if err == ALL_LIMITED && job.auto_resume => {
+                wait_for_allowance(job, item).await?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         match result {
             Err(err) if err == PAUSE_RESTART || err == LIMIT_HIT || err == SWITCH => {
                 aggregator.restarting(part).await;
@@ -1342,7 +1709,9 @@ async fn run_rclone_group(
 /// upload leaves nothing behind in Drive, and every lane writes into the one
 /// folder `root_id` names, so the losers cost only the bandwidth they used.
 /// Returns the account the upload ended up on with its result, so a crawl can
-/// be charged to the right account.
+/// be charged to the right account. `needed` is roughly how many bytes the run
+/// sends, so it goes to an account with that much allowance left today.
+#[allow(clippy::too_many_arguments)]
 async fn run_on_best_account(
     job: &Arc<Job>,
     item: &QueueItemInput,
@@ -1351,6 +1720,7 @@ async fn run_on_best_account(
     files_from: Option<PathBuf>,
     raceable: bool,
     may_restart: bool,
+    needed: u64,
 ) -> Result<(PathBuf, Result<(), String>), String> {
     let lanes = {
         // Only accounts with upload allowance left can take a lane; racing
@@ -1372,7 +1742,7 @@ async fn run_on_best_account(
 
     if lanes < 2 {
         let (sa_path, sa_email) =
-            select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Upload).await?;
+            select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Upload { needed }).await?;
         let result = run_rclone_command(
             job,
             &sa_path,
@@ -1390,7 +1760,9 @@ async fn run_on_best_account(
 
     let mut accounts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
-        accounts.push(select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Upload).await?);
+        accounts.push(
+            select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Upload { needed }).await?,
+        );
     }
     log::info!(
         target: "rclone",
@@ -1510,7 +1882,18 @@ async fn run_rclone_command(
         item.id,
         sa_path.to_string_lossy()
     );
-    let args = build_rclone_args(prefs, item, root_id, sa_path, files_from);
+    let mut args = build_rclone_args(prefs, item, root_id, sa_path, files_from);
+    // A repair pass after a check found files that differ compares checksums,
+    // since size and time alone said they were the same.
+    if job
+        .checksum_items
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&item.id)
+        && item.kind != "drive"
+    {
+        args.push("--checksum".to_string());
+    }
     // A restart the user asks for from here on stops this process.
     let restart_generation = control.restart_generation(&item.id);
 
@@ -1521,7 +1904,8 @@ async fn run_rclone_command(
         Some(list) => std::fs::read_to_string(list)
             .ok()
             .map(|paths| paths.lines().count()),
-        None if item.kind == "file" => Some(1),
+        // A server-side copy buffers nothing, so one slot covers it.
+        None if item.kind == "file" || item.kind == "drive" => Some(1),
         None => None,
     };
     let footprint = memory::footprint_mib(&args, files);
@@ -1630,6 +2014,8 @@ async fn run_rclone_command(
     let mut recent_lines: Vec<String> = Vec::new();
     let mut stop_reason = StopReason::None;
     let mut stopped = false;
+    // Bytes of this process already added to its account's daily total.
+    let mut usage_counted = 0_u64;
 
     loop {
         tokio::select! {
@@ -1709,6 +2095,13 @@ async fn run_rclone_command(
                         stopped = true;
                         stop_child(&mut child, pid, item, stop_reason).await;
                     }
+                }
+                // Every lane and group counts against its own account's daily
+                // allowance, shown or not.
+                if let Some(sent) = stats_bytes(&line) {
+                    let delta = if sent >= usage_counted { sent - usage_counted } else { sent };
+                    usage_counted = sent;
+                    account_usage::record(sa_path, delta);
                 }
                 if let Some((bytes, total, speed)) = parse_json_progress(
                     &line,
@@ -1821,9 +2214,8 @@ async fn run_rclone_command(
             // lanes stop before they can finish a second copy.
             race.finished(*lane);
         }
-        if progress.is_direct() {
-            emit_item_status(app, item, "done", None, sa_email);
-        }
+        // `finish_item` reports it done, once it has been checked.
+        let _ = sa_email;
         return Ok(());
     }
 
@@ -2807,42 +3199,98 @@ pub const MAX_SEARCH_RESULTS: usize = 200;
 /// Failure is not an error worth surfacing: the sidebar simply keeps showing
 /// the ID, so this returns None rather than propagating.
 pub async fn resolve_folder_name(
-    prefs: &RclonePreferences,
+    _prefs: &RclonePreferences,
     service_account_folder: &str,
     folder_id: &str,
 ) -> Option<String> {
+    // `lsjson --stat` of a folder used as its own root comes back with an
+    // empty name, so this always gave up and the sidebar showed the bare ID.
     let sa_files = load_service_account_files(service_account_folder).ok()?;
     let sa = sa_files.first()?;
-
-    let args = vec![
-        "lsjson".to_string(),
-        format!("{}:", prefs.remote_name),
-        "--stat".to_string(),
-        "--drive-root-folder-id".to_string(),
-        folder_id.to_string(),
-        "--drive-service-account-file".to_string(),
-        sa.path.to_string_lossy().to_string(),
-    ];
-
-    let output = run_rclone_to_completion(prefs, &args, Duration::from_secs(30))
-        .await
-        .ok()?;
-    if !output.status.success() {
-        log::debug!(
-            target: "rclone",
-            "destination.name_unresolved id={} detail={}",
-            folder_id,
-            describe_command_failure(&output)
-        );
-        return None;
+    match drive_api::get_item(&sa.path, folder_id, None).await {
+        Ok(item) => Some(item.name).filter(|name| !name.trim().is_empty()),
+        Err(err) => {
+            log::debug!(
+                target: "rclone",
+                "destination.name_unresolved id={folder_id} detail={err}"
+            );
+            None
+        }
     }
+}
 
-    let entry: LsJsonEntry = serde_json::from_slice(&output.stdout).ok()?;
-    let name = entry.name.trim();
-    if name.is_empty() || name == "/" {
-        return None;
-    }
-    Some(name.to_string())
+/// What a pasted Drive link points at, for a copy into the destination.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveSource {
+    pub id: String,
+    pub name: String,
+    pub is_folder: bool,
+    pub size: Option<u64>,
+    pub resource_key: Option<String>,
+}
+
+/// Looks a Drive link up as the first service account, which must be able to
+/// read it (shared with the accounts, or "anyone with the link").
+pub async fn resolve_drive_source(
+    service_account_folder: &str,
+    link: &str,
+) -> Result<DriveSource, String> {
+    let (id, _, resource_key) = drive_api::parse_link(link)
+        .ok_or_else(|| "That is not a Google Drive link or ID.".to_string())?;
+    let sa_files = load_service_account_files(service_account_folder)?;
+    let sa = sa_files
+        .first()
+        .ok_or("No valid service account JSON files found in the selected folder.")?;
+    let item = drive_api::get_item(&sa.path, &id, resource_key.as_deref()).await?;
+    Ok(DriveSource {
+        id: item.id,
+        name: item.name,
+        is_folder: item.is_folder,
+        size: item.size,
+        resource_key,
+    })
+}
+
+/// One service account's day, for the accounts window.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsage {
+    pub file: String,
+    pub email: Option<String>,
+    /// Bytes this app uploaded or copied on the account over the last day.
+    pub used_bytes: u64,
+    pub limit_bytes: u64,
+    /// Unix seconds until which the account is set aside, having hit the limit.
+    pub limited_until: Option<u64>,
+    /// Unix seconds at which its oldest counted upload leaves the day.
+    pub eases_at: Option<u64>,
+}
+
+/// The daily usage of every account in the folder, by file name.
+pub fn account_usage_report(
+    app: &AppHandle,
+    service_account_folder: &str,
+) -> Result<Vec<AccountUsage>, String> {
+    account_usage::load(app);
+    account_limits::load(app);
+    let mut accounts: Vec<AccountUsage> = load_service_account_files(service_account_folder)?
+        .into_iter()
+        .map(|account| AccountUsage {
+            file: account
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            email: account.email.clone(),
+            used_bytes: account_usage::used(&account.path),
+            limit_bytes: account_usage::DAILY_LIMIT_BYTES,
+            limited_until: account_limits::limited_until(&account.path),
+            eases_at: account_usage::eases_at(&account.path),
+        })
+        .collect();
+    accounts.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(accounts)
 }
 
 pub async fn search_remote_folders(
@@ -2917,12 +3365,109 @@ fn exclude_args(prefs: &RclonePreferences) -> Vec<String> {
         .collect()
 }
 
-/// The name a folder item's own folder gets inside the destination.
-fn item_folder_name(item: &QueueItemInput) -> &str {
+/// The name a folder item's own folder gets inside the destination: the local
+/// folder's, or the Drive folder's for a copy from a link.
+///
+/// A Drive name may contain `/`, which on the command line would make nested
+/// folders ("AC/DC" -> "AC" > "DC"); it is written the way rclone itself
+/// writes a slash inside a Drive name, as a full-width solidus.
+fn item_folder_name(item: &QueueItemInput) -> String {
+    if let Some(name) = item.name.as_deref().filter(|name| !name.trim().is_empty()) {
+        return name.replace('/', "\u{FF0F}");
+    }
     Path::new(&item.path)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("folder")
+        .to_string()
+}
+
+/// Whether the item lands in a folder of its own inside the destination: a
+/// local folder, or a Drive folder copied from a link.
+fn makes_own_folder(item: &QueueItemInput) -> bool {
+    item.kind == "folder" || (item.kind == "drive" && item.source_is_folder != Some(false))
+}
+
+/// The Drive ID a "drive" item copies from; its path is `drive:<ID>`.
+fn drive_source_id(item: &QueueItemInput) -> &str {
+    item.path.strip_prefix("drive:").unwrap_or(&item.path)
+}
+
+/// `remote,root_folder_id=ID[,resource_key=KEY]:` - the source of a copy from
+/// a Drive link, as a connection string. Its parameters win over the
+/// `--drive-root-folder-id` flag the destination is given.
+fn drive_source_remote(prefs: &RclonePreferences, item: &QueueItemInput) -> String {
+    let mut remote = format!(
+        "{},root_folder_id={}",
+        prefs.remote_name,
+        drive_source_id(item)
+    );
+    if let Some(key) = item
+        .resource_key
+        .as_deref()
+        .filter(|key| {
+            key.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .filter(|key| !key.is_empty())
+    {
+        remote.push_str(&format!(",resource_key={key}"));
+    }
+    remote.push(':');
+    remote
+}
+
+/// The command for a copy from a Drive link. Drive copies it server-side, so
+/// nothing passes through this machine. A folder is copied into the item's
+/// own folder (`root_id`); a single file into the destination by ID.
+fn build_drive_copy_args(
+    prefs: &RclonePreferences,
+    item: &QueueItemInput,
+    root_id: &str,
+    sa_path: &Path,
+) -> Vec<String> {
+    let sa = sa_path.to_string_lossy().to_string();
+    let mut args = if item.source_is_folder == Some(false) {
+        vec![
+            "backend".to_string(),
+            "copyid".to_string(),
+            format!("{}:", prefs.remote_name),
+            drive_source_id(item).to_string(),
+            format!("{},root_folder_id={root_id}:", prefs.remote_name),
+        ]
+    } else {
+        vec![
+            "copy".to_string(),
+            drive_source_remote(prefs, item),
+            format!("{}:", prefs.remote_name),
+            "--drive-root-folder-id".to_string(),
+            root_id.to_string(),
+            "--server-side-across-configs".to_string(),
+            "--transfers".to_string(),
+            prefs.transfers.to_string(),
+            "--checkers".to_string(),
+            prefs.checkers.to_string(),
+            "--stats".to_string(),
+            "1s".to_string(),
+            "--stats-log-level".to_string(),
+            "INFO".to_string(),
+        ]
+    };
+    args.extend([
+        "--log-level".to_string(),
+        "INFO".to_string(),
+        "--use-json-log".to_string(),
+        "--drive-service-account-file".to_string(),
+        sa,
+        "--retries".to_string(),
+        prefs.retries.to_string(),
+        "--drive-stop-on-upload-limit".to_string(),
+    ]);
+    if item.source_is_folder != Some(false) {
+        args.extend(exclude_args(prefs));
+    }
+    args.extend(extra_args(prefs));
+    args
 }
 
 /// The upload command. It copies into the root of the remote, and the root is
@@ -2935,6 +3480,9 @@ fn build_rclone_args(
     sa_path: &Path,
     files_from: Option<&Path>,
 ) -> Vec<String> {
+    if item.kind == "drive" {
+        return build_drive_copy_args(prefs, item, root_id, sa_path);
+    }
     let mut args = vec![
         "copy".to_string(),
         item.path.clone(),
@@ -3079,8 +3627,8 @@ fn read_service_account_email(path: &Path) -> Result<Option<String>, String> {
 /// What an account is picked for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Purpose {
-    /// Uploading, which needs daily upload allowance left.
-    Upload,
+    /// Uploading about `needed` bytes, which needs daily allowance left.
+    Upload { needed: u64 },
     /// Listing or creating a folder, which any account can do.
     Metadata,
 }
@@ -3097,16 +3645,38 @@ async fn select_service_account(
 
     // Least recently used, except that an account which has crawled comes
     // after every account that has not (see `mark_slow`), and an account at
-    // its daily upload limit is not used for uploads at all.
-    let best_idx = guard
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            purpose == Purpose::Metadata || !account_limits::is_limited(&entry.path)
-        })
-        .min_by_key(|(_, entry)| (entry.slow_marks, entry.last_used))
-        .map(|(idx, _)| idx)
-        .ok_or_else(|| ALL_LIMITED.to_string())?;
+    // its daily upload limit is not used for uploads at all. An upload goes
+    // to an account with room for all of it today when there is one, and
+    // otherwise to the one with the most room: started on an account about to
+    // run dry, a big file was cut off near the end and sent again elsewhere.
+    let best_idx = match purpose {
+        Purpose::Metadata => guard
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| (entry.slow_marks, entry.last_used))
+            .map(|(idx, _)| idx),
+        Purpose::Upload { needed } => {
+            let open: Vec<(usize, u64)> = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !account_limits::is_limited(&entry.path))
+                .map(|(idx, entry)| (idx, account_usage::headroom(&entry.path)))
+                .collect();
+            let fits = open
+                .iter()
+                .filter(|(_, headroom)| *headroom >= needed)
+                .min_by_key(|(idx, _)| (guard[*idx].slow_marks, guard[*idx].last_used))
+                .map(|(idx, _)| *idx);
+            fits.or_else(|| {
+                open.iter()
+                    .max_by_key(|(idx, headroom)| {
+                        (*headroom, std::cmp::Reverse(guard[*idx].last_used))
+                    })
+                    .map(|(idx, _)| *idx)
+            })
+        }
+    }
+    .ok_or_else(|| ALL_LIMITED.to_string())?;
 
     let next = tick.fetch_add(1, Ordering::Relaxed) + 1;
     guard[best_idx].last_used = next;
@@ -3207,8 +3777,30 @@ fn parse_json_progress(line: &str, path: &str, kind: &str) -> Option<(u64, u64, 
     }
 
     let bytes = stats.get("bytes").and_then(|v| v.as_u64())?;
+    // A server-side copy (a Drive link copied into the destination) moves no
+    // bytes through this machine; rclone counts it apart.
+    let copied = stats
+        .get("serverSideCopyBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let total = stats.get("totalBytes").and_then(|v| v.as_u64())?;
-    Some((bytes, total, speed))
+    Some((bytes.max(copied), total, speed))
+}
+
+/// The bytes a stats line says the whole process has moved, uploaded or
+/// copied server-side: what counts against the account's daily allowance.
+fn stats_bytes(line: &str) -> Option<u64> {
+    if !line.trim_start().starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    let stats = value.get("stats")?;
+    let bytes = stats.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+    let copied = stats
+        .get("serverSideCopyBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Some(bytes.max(copied))
 }
 
 /// The `transferring` entries of a stats line as (name, bytes, size, speed).
@@ -3609,6 +4201,8 @@ mod tests {
             exclude_patterns: exclude_patterns.iter().map(|p| p.to_string()).collect(),
             extra_args: Vec::new(),
             restart_slow_below_bytes_per_sec: 0.0,
+            auto_resume_after_limit: true,
+            verify_uploads: true,
         }
     }
 
@@ -3717,6 +4311,7 @@ mod tests {
             path: "/movies/Flyboys (2006)".to_string(),
             kind: "folder".to_string(),
             destination_folder_id: "FOLDER".to_string(),
+            ..QueueItemInput::default()
         }
     }
 
@@ -3928,6 +4523,176 @@ mod tests {
             None,
         );
         assert!(args.iter().any(|arg| arg == "--drive-stop-on-upload-limit"));
+    }
+
+    fn check_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code as u32)
+        };
+        std::process::Output {
+            status,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn reads_what_rclone_check_found() {
+        // As rclone 1.76 prints it with --combined -.
+        assert_eq!(
+            interpret_check(&check_output(0, "= a.mkv\n= sub/b.srt\n", "")),
+            Check::Matched
+        );
+        let Check::Differs(summary) = interpret_check(&check_output(
+            1,
+            "= ok.mkv\n* a.mkv\n+ sub/b.srt\n+ c.nfo\n",
+            "ERROR : a.mkv: sizes differ\n",
+        )) else {
+            panic!("differences not reported");
+        };
+        assert!(
+            summary.contains("1 different in Drive (a.mkv)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("2 missing from Drive (sub/b.srt, c.nfo)"),
+            "{summary}"
+        );
+        assert!(matches!(
+            interpret_check(&check_output(
+                0,
+                "= a\n",
+                "NOTICE: 3 hashes could not be checked\n"
+            )),
+            Check::NotChecked(_)
+        ));
+        assert!(matches!(
+            interpret_check(&check_output(2, "", "CRITICAL: directory not found\n")),
+            Check::NotChecked(_)
+        ));
+    }
+
+    #[test]
+    fn a_drive_link_is_copied_server_side() {
+        let prefs = test_prefs(&[".DS_Store"]);
+        let folder = QueueItemInput {
+            id: "drive:1AbCdEfGhIjK".to_string(),
+            path: "drive:1AbCdEfGhIjK".to_string(),
+            kind: "drive".to_string(),
+            destination_folder_id: "DEST".to_string(),
+            name: Some("Season 1".to_string()),
+            source_is_folder: Some(true),
+            resource_key: Some("0-key_1".to_string()),
+        };
+        let args = build_rclone_args(&prefs, &folder, "ITEM_ROOT", Path::new("/sa.json"), None);
+        assert_eq!(
+            args[..3],
+            [
+                "copy",
+                "gdrive,root_folder_id=1AbCdEfGhIjK,resource_key=0-key_1:",
+                "gdrive:"
+            ]
+        );
+        assert!(args.iter().any(|a| a == "--server-side-across-configs"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--drive-root-folder-id" && w[1] == "ITEM_ROOT"));
+        assert!(args.iter().any(|a| a == "--drive-stop-on-upload-limit"));
+        assert!(makes_own_folder(&folder));
+        assert_eq!(item_folder_name(&folder), "Season 1");
+        let slashed = QueueItemInput {
+            name: Some("AC/DC".to_string()),
+            ..folder.clone()
+        };
+        assert_eq!(item_folder_name(&slashed), "AC\u{FF0F}DC");
+
+        let file = QueueItemInput {
+            source_is_folder: Some(false),
+            ..folder
+        };
+        let args = build_rclone_args(&prefs, &file, "DEST", Path::new("/sa.json"), None);
+        assert_eq!(
+            args[..5],
+            [
+                "backend",
+                "copyid",
+                "gdrive:",
+                "1AbCdEfGhIjK",
+                "gdrive,root_folder_id=DEST:"
+            ]
+        );
+        assert!(!makes_own_folder(&file));
+        assert!(!args.iter().any(|a| a == "--exclude"));
+    }
+
+    #[test]
+    fn server_side_copies_count_as_moved_bytes() {
+        let line = r#"{"stats":{"bytes":0,"serverSideCopyBytes":5000,"totalBytes":9000}}"#;
+        assert_eq!(stats_bytes(line), Some(5000));
+        assert_eq!(
+            parse_json_progress(line, "drive:x", "drive"),
+            Some((5000, 9000, Some(0)))
+        );
+        assert_eq!(stats_bytes(r#"{"level":"info","msg":"x"}"#), None);
+    }
+
+    #[test]
+    fn says_how_long_until_an_account_frees_up() {
+        assert_eq!(human_duration(0), "under a minute");
+        assert_eq!(human_duration(30), "1 min");
+        assert_eq!(human_duration(3600), "1 h");
+        assert_eq!(human_duration(3 * 3600 + 11 * 60 + 5), "3 h 12 min");
+    }
+
+    #[tokio::test]
+    async fn an_upload_goes_to_an_account_with_room_for_it() {
+        const GB: u64 = 1000 * 1000 * 1000;
+        let account = |name: &str, last_used| ServiceAccountFile {
+            path: std::env::temp_dir().join(format!("gdx-headroom-test-{name}.json")),
+            email: None,
+            last_used,
+            slow_marks: 0,
+        };
+        // `nearly_full` is the least recently used, but has 5 GB left today.
+        let nearly_full = account("nearly-full", 1);
+        let roomy = account("roomy", 2);
+        let half = account("half", 3);
+        account_usage::record(
+            &nearly_full.path,
+            account_usage::PLANNING_LIMIT_BYTES - 5 * GB,
+        );
+        account_usage::record(&half.path, account_usage::PLANNING_LIMIT_BYTES / 2);
+        let pool = Arc::new(Mutex::new(vec![
+            nearly_full.clone(),
+            roomy.clone(),
+            half.clone(),
+        ]));
+        let tick = Arc::new(AtomicU64::new(10));
+
+        let (picked, _) = select_service_account(&pool, &tick, Purpose::Upload { needed: 50 * GB })
+            .await
+            .unwrap();
+        assert_eq!(picked, roomy.path, "skips the account that would run dry");
+
+        // A small upload fits anywhere, so the usual order applies again.
+        let (picked, _) = select_service_account(&pool, &tick, Purpose::Upload { needed: GB })
+            .await
+            .unwrap();
+        assert_eq!(picked, nearly_full.path);
+
+        // Nothing has room for 2 TB: the account with the most room takes it.
+        let (picked, _) =
+            select_service_account(&pool, &tick, Purpose::Upload { needed: 2000 * GB })
+                .await
+                .unwrap();
+        assert_eq!(picked, roomy.path);
     }
 
     #[test]

@@ -46,7 +46,13 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { useLocalUploadQueue } from '@/store/local-upload-queue-store'
+import {
+  itemDisplayName,
+  useLocalUploadQueue,
+  type LocalUploadItemKind,
+  type StatusReason,
+} from '@/store/local-upload-queue-store'
+import { AccountsDialog } from './AccountsDialog'
 import { usePreferences } from '@/services/preferences'
 import { useTransferUiStore } from '@/store/transfer-ui-store'
 import { ProgressBar } from './ProgressBar'
@@ -71,6 +77,9 @@ import { logger } from '@/lib/logger'
 import {
   BrushCleaningIcon,
   ChevronDownIcon,
+  CloudIcon,
+  HardDriveUploadIcon,
+  UsersIcon,
   ChevronRightIcon,
   FileIcon,
   FilePlusIcon,
@@ -109,11 +118,15 @@ const WAITING_FOR_MEMORY = 'Waiting for memory'
 /** Status of an item stopped because every account hit the daily limit. */
 const LIMIT_REACHED = 'Limit reached'
 
-function getPathName(path: string): string {
-  const normalized = path.replace(/[/\\]+$/g, '')
-  const parts = normalized.split(/[/\\]/)
-  return parts[parts.length - 1] || normalized
-}
+/** Status of an item waiting for an account to come off the daily limit. */
+const WAITING_FOR_LIMIT = 'Waiting for daily limit'
+
+/** Status labels whose message is worth a tooltip. */
+const EXPLAINED_LABELS = new Set([
+  WAITING_FOR_MEMORY,
+  WAITING_FOR_LIMIT,
+  'Done (not verified)',
+])
 
 /**
  * Files inside a folder arrive from two sources: `list_item_files` returns
@@ -149,7 +162,10 @@ interface TransferRowData {
   id: string
   name: string
   path: string
-  kind: 'file' | 'folder'
+  kind: LocalUploadItemKind
+  /** For a Drive copy: whether its source is a folder. */
+  sourceIsFolder: boolean | null
+  statusReason: StatusReason | null
   status: UploadRuntimeStatus
   destinationFolderId: string | null
   destinationLabel: string | null
@@ -176,6 +192,7 @@ export function TransferTable({
   onRemoveSelected,
   onRestartSelected,
   onResetLimits,
+  onAddDriveLinks,
   isUploading,
 }: {
   isDropActive: boolean
@@ -186,12 +203,17 @@ export function TransferTable({
   /** Restart running uploads straight away on another service account. */
   onRestartSelected: (itemIds: string[]) => void
   /** Let every account upload again after the daily limit. */
-  onResetLimits: () => void
+  onResetLimits: () => Promise<void>
+  /** Open the "Copy from Drive links" dialog. */
+  onAddDriveLinks: () => void
   isUploading: boolean
 }) {
   const items = useLocalUploadQueue(s => s.items)
   const clear = useLocalUploadQueue(s => s.clear)
   const addItems = useLocalUploadQueue(s => s.addItems)
+  const addDriveItems = useLocalUploadQueue(s => s.addDriveItems)
+  const clearInterrupted = useLocalUploadQueue(s => s.clearInterrupted)
+  const [accountsOpen, setAccountsOpen] = useState(false)
   const setItemsDestination = useLocalUploadQueue(s => s.setItemsDestination)
   const { data: preferences } = usePreferences()
   const speedUnit: SpeedUnit = preferences?.speedUnit ?? 'bytes'
@@ -252,7 +274,12 @@ export function TransferTable({
         throw new Error('This item has no destination folder yet.')
       }
 
-      const links = await resolveItemLinks(row.path, row.kind, destination)
+      // A Drive copy is found in its destination by name; its path is an ID.
+      const links = await resolveItemLinks(
+        row.kind === 'drive' ? row.name : row.path,
+        isFolderLike(row) ? 'folder' : 'file',
+        destination
+      )
       const files: Record<string, string> = {}
       for (const entry of links.files) files[entry.filePath] = entry.fileId
       const resolved = { folderId: links.folderId, files }
@@ -269,20 +296,18 @@ export function TransferTable({
       try {
         const links = await ensureLinks(row)
         const firstFileId = Object.values(links.files)[0]
-        const url =
-          row.kind === 'folder'
-            ? links.folderId
-              ? driveFolderUrl(links.folderId)
-              : null
-            : firstFileId
-              ? driveFileUrl(firstFileId)
-              : null
+        const url = isFolderLike(row)
+          ? links.folderId
+            ? driveFolderUrl(links.folderId)
+            : null
+          : firstFileId
+            ? driveFileUrl(firstFileId)
+            : null
         if (!url) {
           toast.message('No link yet', {
-            description:
-              row.kind === 'folder'
-                ? 'The folder has not been created in Drive yet.'
-                : 'The file finishes uploading before it gets a link.',
+            description: isFolderLike(row)
+              ? 'The folder has not been created in Drive yet.'
+              : 'The file finishes uploading before it gets a link.',
           })
           return
         }
@@ -357,15 +382,25 @@ export function TransferTable({
 
       // The backend gives a preparing item a message only when it is holding
       // the upload until there is memory for it (src-tauri upload/memory.rs).
-      const limitReached =
-        runtime === 'failed' && item.failureReason === 'limit'
+      const reason = item.statusReason ?? null
+      const limitReached = runtime === 'failed' && reason === 'limit'
       const statusLabel = limitReached
         ? LIMIT_REACHED
-        : runtime === 'preparing' && progressState === 'uploading'
-          ? item.message
-            ? WAITING_FOR_MEMORY
-            : 'Preparing'
-          : TRANSFER_STATUS[progressState].label
+        : runtime === 'preparing' && reason === 'limit_wait'
+          ? WAITING_FOR_LIMIT
+          : runtime === 'uploading' && reason === 'verifying'
+            ? 'Verifying'
+            : runtime === 'done' && reason === 'verified'
+              ? 'Verified'
+              : runtime === 'done' && reason === 'unverified'
+                ? 'Done (not verified)'
+                : runtime === 'preparing' && progressState === 'uploading'
+                  ? item.message
+                    ? WAITING_FOR_MEMORY
+                    : 'Preparing'
+                  : item.interrupted && runtime === 'queued'
+                    ? 'Interrupted'
+                    : TRANSFER_STATUS[progressState].label
 
       // A paused transfer has no meaningful rate, so both columns read as "no
       // value" rather than the previous "0 B/s" and "∞".
@@ -383,9 +418,11 @@ export function TransferTable({
 
       return {
         id: item.id,
-        name: getPathName(item.path),
+        name: itemDisplayName(item),
         path: item.path,
         kind: item.kind,
+        sourceIsFolder: item.sourceIsFolder ?? null,
+        statusReason: item.statusReason ?? null,
         status: runtime,
         destinationFolderId: item.destinationFolderId ?? null,
         destinationLabel: item.destinationLabel ?? null,
@@ -441,6 +478,13 @@ export function TransferTable({
   }, [tick])
 
   const hasAny = items.length > 0
+  const interruptedIds = useMemo(
+    () =>
+      items
+        .filter(item => item.interrupted && item.status === 'queued')
+        .map(item => item.id),
+    [items]
+  )
   const hasCompleted = items.some(i => i.status === 'done')
 
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
@@ -476,6 +520,11 @@ export function TransferTable({
     (itemIds: string[]) => onRestartSelectedRef.current(itemIds),
     []
   )
+  const onResetLimitsRef = useRef(onResetLimits)
+  useEffect(() => {
+    onResetLimitsRef.current = onResetLimits
+  }, [onResetLimits])
+  const resetLimits = useCallback(() => onResetLimitsRef.current(), [])
   const lastIndexRef = useRef<number | null>(null)
   const [focusedIndex, setFocusedIndex] = useState(0)
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({})
@@ -566,8 +615,9 @@ export function TransferTable({
             lines.push(`${row.name}\t${driveFolderUrl(links.folderId)}`)
           }
           for (const [filePath, fileId] of Object.entries(links.files)) {
-            const label =
-              row.kind === 'folder' ? `${row.name}/${filePath}` : row.name
+            const label = isFolderLike(row)
+              ? `${row.name}/${filePath}`
+              : row.name
             lines.push(`${label}\t${driveFileUrl(fileId)}`)
           }
         } catch (error) {
@@ -612,7 +662,19 @@ export function TransferTable({
         return
       }
 
-      addItems([{ path: entry.path, kind: entry.kind }])
+      if (entry.driveSource) {
+        addDriveItems([
+          {
+            id: entry.driveSource.id,
+            name: entry.name,
+            isFolder: entry.driveSource.isFolder,
+            size: entry.totalBytes,
+            resourceKey: entry.driveSource.resourceKey,
+          },
+        ])
+      } else {
+        addItems([{ path: entry.path, kind: entry.kind }])
+      }
       // Pin it back to the folder it originally went to; the sidebar
       // destination may point somewhere else now.
       if (entry.destinationFolderId) {
@@ -624,7 +686,7 @@ export function TransferTable({
       }
       toast.success('Added to the queue', { description: entry.name })
     },
-    [addItems, items, setItemsDestination]
+    [addDriveItems, addItems, items, setItemsDestination]
   )
 
   // `flexRender` turns each `cell` function into a component, so React compares
@@ -694,7 +756,9 @@ export function TransferTable({
               ) : (
                 <span className="size-5 shrink-0" aria-hidden="true" />
               )}
-              {item.kind === 'folder' ? (
+              {item.kind === 'drive' ? (
+                <CloudIcon className="size-4 shrink-0 text-muted-foreground" />
+              ) : item.kind === 'folder' ? (
                 <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
               ) : (
                 <FileIcon className="size-4 shrink-0 text-muted-foreground" />
@@ -707,7 +771,11 @@ export function TransferTable({
                 </TooltipTrigger>
                 <TooltipContent side="bottom" align="start">
                   <div className="max-w-[520px] space-y-1 text-xs">
-                    <div className="break-all">{item.path}</div>
+                    <div className="break-all">
+                      {item.kind === 'drive'
+                        ? `Copied by Drive from ${item.path.replace(/^drive:/, 'ID ')}`
+                        : item.path}
+                    </div>
                     {item.saEmail ? (
                       <div className="break-all opacity-80">
                         Service account: {item.saEmail}
@@ -799,12 +867,11 @@ export function TransferTable({
           // A folder exists in Drive as soon as rclone starts writing into it,
           // so its link is available mid-upload. A single file only gets one
           // once it has finished.
-          const canCopyLink =
-            item.kind === 'folder'
-              ? item.status === 'uploading' ||
-                item.status === 'paused' ||
-                item.status === 'done'
-              : item.status === 'done'
+          const canCopyLink = isFolderLike(item)
+            ? item.status === 'uploading' ||
+              item.status === 'paused' ||
+              item.status === 'done'
+            : item.status === 'done'
           return (
             <div className="flex items-center gap-0.5">
               {canCopyLink ? (
@@ -847,13 +914,22 @@ export function TransferTable({
                 >
                   <RotateCcwIcon className="size-3.5" />
                 </RowActionButton>
-              ) : item.status === 'uploading' ? (
+              ) : item.status === 'uploading' &&
+                item.statusReason !== 'verifying' ? (
                 <RowActionButton
                   label={`Restart ${item.name} on another account`}
                   tooltip="Restart on another account"
                   onClick={() => restartItems([item.id])}
                 >
                   <RefreshCwIcon className="size-3.5" />
+                </RowActionButton>
+              ) : item.statusReason === 'limit_wait' ? (
+                <RowActionButton
+                  label={`Try ${item.name} now`}
+                  tooltip="Try now - lets every account upload again"
+                  onClick={() => void resetLimits()}
+                >
+                  <RotateCcwIcon className="size-3.5" />
                 </RowActionButton>
               ) : null}
               {removable ? (
@@ -873,6 +949,7 @@ export function TransferTable({
       removeSelected,
       retryItems,
       restartItems,
+      resetLimits,
     ]
   )
 
@@ -1103,6 +1180,11 @@ export function TransferTable({
                 <FolderPlusIcon />
                 Add Folders…
               </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={onAddDriveLinks}>
+                <HardDriveUploadIcon />
+                Copy from Drive links…
+              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
 
@@ -1185,7 +1267,11 @@ export function TransferTable({
                 <RefreshCwIcon />
                 Restart on another account
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={onResetLimits}>
+              <DropdownMenuItem onSelect={() => setAccountsOpen(true)}>
+                <UsersIcon />
+                Service accounts &amp; daily usage…
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void onResetLimits()}>
                 <RotateCcwIcon />
                 {hasLimited
                   ? 'Reset daily limits (some items hit them)'
@@ -1255,6 +1341,42 @@ export function TransferTable({
       </AlertDialog>
 
       <PreflightDialog open={preflightOpen} onOpenChange={setPreflightOpen} />
+
+      <AccountsDialog
+        open={accountsOpen}
+        onOpenChange={setAccountsOpen}
+        onResetLimits={onResetLimits}
+      />
+
+      {interruptedIds.length > 0 ? (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs">
+          <span>
+            {interruptedIds.length === 1
+              ? '1 upload was'
+              : `${interruptedIds.length} uploads were`}{' '}
+            interrupted when GDExplorer closed. Files already in Drive are
+            skipped when it carries on.
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => clearInterrupted(interruptedIds)}
+            >
+              Dismiss
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => onStartSelected(interruptedIds)}
+            >
+              <PlayIcon />
+              Resume
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       <CustomDestinationDialog
         open={customDestinationTargets !== null}
@@ -1710,6 +1832,17 @@ function CustomDestinationDialog({
   )
 }
 
+/** A local folder, or a Drive copy of a folder: both land as a folder. */
+function isFolderLike(row: {
+  kind: LocalUploadItemKind
+  sourceIsFolder: boolean | null
+}): boolean {
+  return (
+    row.kind === 'folder' ||
+    (row.kind === 'drive' && row.sourceIsFolder !== false)
+  )
+}
+
 function RowActionButton({
   label,
   tooltip,
@@ -1780,16 +1913,16 @@ function RemoveButton({
 function StatusCell({ item }: { item: TransferRowData }) {
   const status = TRANSFER_STATUS[item.progressState]
   const waitingForMemory = item.statusLabel === WAITING_FOR_MEMORY
+  const pulses =
+    item.statusLabel === 'Preparing' ||
+    item.statusLabel === 'Verifying' ||
+    waitingForMemory
   // Status is conveyed by icon plus text, not colour alone, so it stays
   // readable for colour-blind users and in increased-contrast mode.
   const content = (
     <span className="inline-flex min-w-0 items-center gap-1">
       <status.Icon
-        className={cn(
-          'size-3.5 shrink-0',
-          (item.statusLabel === 'Preparing' || waitingForMemory) &&
-            'animate-pulse'
-        )}
+        className={cn('size-3.5 shrink-0', pulses && 'animate-pulse')}
       />
       <span className="truncate">{item.statusLabel}</span>
     </span>
@@ -1798,7 +1931,9 @@ function StatusCell({ item }: { item: TransferRowData }) {
   // A failure's message is its error; a held upload's says what it waits for.
   return (
     <div className={cn('flex items-center text-xs', status.text)}>
-      {(item.progressState === 'failed' || waitingForMemory) && item.error ? (
+      {(item.progressState === 'failed' ||
+        EXPLAINED_LABELS.has(item.statusLabel)) &&
+      item.error ? (
         <Tooltip>
           <TooltipTrigger asChild>{content}</TooltipTrigger>
           <TooltipContent side="top" align="start">

@@ -1,7 +1,8 @@
 import { create } from 'zustand'
 import { createJSONStorage, devtools, persist } from 'zustand/middleware'
 
-export type LocalUploadItemKind = 'file' | 'folder'
+/** `drive` is a copy from a Drive link, made server-side by Drive. */
+export type LocalUploadItemKind = 'file' | 'folder' | 'drive'
 
 export type LocalUploadStatus =
   | 'queued'
@@ -12,20 +13,35 @@ export type LocalUploadStatus =
   | 'failed'
 
 /**
- * Why a failed item stopped, when it needs different handling: `limit` means
- * every service account hit Google's daily upload limit, and a retry first
- * clears the accounts' limit marks.
+ * What the backend said about an item beyond its status:
+ * - `limit`: failed because every account hit Google's daily upload limit;
+ *   a retry first clears the accounts' limit marks.
+ * - `limit_wait`: waiting for an account to come off the limit; it carries
+ *   on by itself.
+ * - `verifying`: being compared with Drive by checksum.
+ * - `verified` / `unverified`: done, and whether the check vouched for it.
  */
-export type FailureReason = 'limit'
+export type StatusReason =
+  | 'limit'
+  | 'limit_wait'
+  | 'verifying'
+  | 'verified'
+  | 'unverified'
 
 export interface LocalUploadItem {
   id: string
+  /** A local path, or `drive:<ID>` for a copy from a Drive link. */
   path: string
   kind: LocalUploadItemKind
   addedAt: number
   status?: LocalUploadStatus
   message?: string | null
-  failureReason?: FailureReason | null
+  statusReason?: StatusReason | null
+  /**
+   * Was running when the app last closed. Nothing runs for it until it is
+   * started again, so the list offers to resume it.
+   */
+  interrupted?: boolean
   bytesSent?: number
   totalBytes?: number
   saEmail?: string | null
@@ -41,6 +57,34 @@ export interface LocalUploadItem {
    * finished item's Drive links up against the new one finds nothing.
    */
   uploadedToFolderId?: string | null
+  /** For a Drive copy: what the source is called. */
+  name?: string | null
+  /** For a Drive copy: whether the source is a folder. */
+  sourceIsFolder?: boolean | null
+  /** For a Drive copy of an older link-shared item: its resource key. */
+  resourceKey?: string | null
+}
+
+/** What `resolve_drive_source` says a pasted link points at. */
+export interface DriveSource {
+  id: string
+  name: string
+  isFolder: boolean
+  size: number | null
+  resourceKey: string | null
+}
+
+/** One entry of the backend's `upload_snapshot`. */
+export interface UploadItemSnapshot {
+  itemId: string
+  path: string
+  kind: string
+  status: string
+  message: string | null
+  saEmail: string | null
+  reason: string | null
+  bytesSent: number
+  totalBytes: number
 }
 
 interface LocalUploadQueueState {
@@ -49,12 +93,14 @@ interface LocalUploadQueueState {
   addItems: (items: Pick<LocalUploadItem, 'path' | 'kind'>[]) => void
   addFiles: (paths: string[]) => void
   addFolders: (paths: string[]) => void
+  /** Adds copies from Drive links; a source already queued is skipped. */
+  addDriveItems: (sources: DriveSource[]) => void
   setItemStatus: (
     itemId: string,
     status: LocalUploadItem['status'],
     message?: string | null,
     saEmail?: string | null,
-    failureReason?: FailureReason | null
+    statusReason?: StatusReason | null
   ) => void
   setItemProgress: (
     itemId: string,
@@ -72,21 +118,14 @@ interface LocalUploadQueueState {
   resetStaleUploadState: () => void
   /** Applies what the backend last said about each item (after a reload). */
   applySnapshot: (snapshot: UploadItemSnapshot[]) => void
+  /**
+   * After a fresh launch: rows that were running when the app closed go back
+   * to queued, flagged as interrupted. Returns their ids.
+   */
+  markInterrupted: () => string[]
+  clearInterrupted: (itemIds: string[]) => void
   remove: (path: string) => void
   clear: () => void
-}
-
-/** One entry of the backend's `upload_snapshot`. */
-export interface UploadItemSnapshot {
-  itemId: string
-  path: string
-  kind: string
-  status: string
-  message: string | null
-  saEmail: string | null
-  reason: string | null
-  bytesSent: number
-  totalBytes: number
 }
 
 const IN_FLIGHT = new Set(['preparing', 'uploading', 'paused'])
@@ -98,29 +137,51 @@ const KNOWN_STATUSES = new Set([
   'done',
   'failed',
 ])
+const KNOWN_REASONS = new Set([
+  'limit',
+  'limit_wait',
+  'verifying',
+  'verified',
+  'unverified',
+])
 
-export function toFailureReason(
+export function toStatusReason(
   reason: string | null | undefined
-): FailureReason | null {
-  return reason === 'limit' ? 'limit' : null
+): StatusReason | null {
+  return reason && KNOWN_REASONS.has(reason) ? (reason as StatusReason) : null
+}
+
+/** The queue id and path of a copy from a Drive link. */
+export function driveItemPath(id: string): string {
+  return `drive:${id}`
+}
+
+/** What a row is called: a Drive copy's source name, or its path's last part. */
+export function itemDisplayName(
+  item: Pick<LocalUploadItem, 'kind' | 'name' | 'path'>
+): string {
+  if (item.kind === 'drive' && item.name) return item.name
+  const normalized = item.path.replace(/[/\\]+$/g, '')
+  const parts = normalized.split(/[/\\]/)
+  return parts[parts.length - 1] || normalized
 }
 
 function addUniqueItems(
   existing: LocalUploadItem[],
-  incoming: Pick<LocalUploadItem, 'path' | 'kind'>[]
+  incoming: (Pick<LocalUploadItem, 'path' | 'kind'> &
+    Partial<LocalUploadItem>)[]
 ): LocalUploadItem[] {
   if (incoming.length === 0) return existing
 
   const existingPaths = new Set(existing.map(item => item.path))
   const newItems: LocalUploadItem[] = []
 
-  for (const { path, kind } of incoming) {
-    if (existingPaths.has(path)) continue
-    existingPaths.add(path)
+  for (const entry of incoming) {
+    if (existingPaths.has(entry.path)) continue
+    existingPaths.add(entry.path)
     newItems.push({
-      id: path,
-      path,
-      kind,
+      ...entry,
+      id: entry.path,
       addedAt: Date.now(),
       status: 'queued',
     })
@@ -129,26 +190,58 @@ function addUniqueItems(
   return existing.concat(newItems)
 }
 
-// The queue used to be persisted here. Drop what earlier versions wrote so the
-// dead entry does not sit in localStorage forever.
+/** Back to queued, with nothing left over from the last run. */
+function freshRow(item: LocalUploadItem): LocalUploadItem {
+  return {
+    ...item,
+    status: 'queued',
+    message: null,
+    statusReason: null,
+    interrupted: false,
+    bytesSent: undefined,
+    totalBytes: item.kind === 'drive' ? item.totalBytes : undefined,
+    saEmail: null,
+  }
+}
+
+// Earlier versions kept the queue under these keys; drop what they wrote so
+// the dead entries do not sit in storage forever.
 try {
   localStorage.removeItem('gdexplorer-upload-queue')
+  sessionStorage.removeItem('gdexplorer-upload-queue-session')
 } catch {
   // Storage can be unavailable (private mode, embedded webview); nothing to do.
 }
 
+const LAUNCH_MARK = 'gdexplorer-launched'
+
 /**
- * The queue lives in session storage: it survives a reload of the window
- * (right-click > Reload used to empty the list while rclone kept uploading,
- * out of sight and impossible to pause), but not a restart of the app. Kept
- * across launches, a finished batch came back on every start looking like
- * work still to do. After a reload, `applySnapshot` brings each row up to
- * date with what the backend did meanwhile.
+ * True the first time it is asked after the app started, false after a
+ * reload of the window. Session storage outlives a reload but not the app.
+ */
+export function claimFreshLaunch(): boolean {
+  try {
+    if (sessionStorage.getItem(LAUNCH_MARK)) return false
+    sessionStorage.setItem(LAUNCH_MARK, '1')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The queue survives a reload of the window and a restart of the app or the
+ * machine: multi-terabyte jobs run for days, and a restart used to lose the
+ * list. Every row keeps its status, so a finished batch comes back finished
+ * rather than as work to do (why the queue was once not kept at all). After a
+ * reload `applySnapshot` brings rows up to date with the uploads that kept
+ * running; after a restart `markInterrupted` offers to start the ones that
+ * were cut off.
  */
 export const useLocalUploadQueue = create<LocalUploadQueueState>()(
   devtools(
     persist(
-      set => ({
+      (set, get) => ({
         items: [],
 
         addItems: incoming =>
@@ -184,6 +277,25 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
             'addFolders'
           ),
 
+        addDriveItems: sources =>
+          set(
+            state => ({
+              items: addUniqueItems(
+                state.items,
+                sources.map(source => ({
+                  path: driveItemPath(source.id),
+                  kind: 'drive' as const,
+                  name: source.name,
+                  sourceIsFolder: source.isFolder,
+                  resourceKey: source.resourceKey,
+                  totalBytes: source.size ?? undefined,
+                }))
+              ),
+            }),
+            undefined,
+            'addDriveItems'
+          ),
+
         // Not every status event carries the service account (pause/resume events
         // omit it), so keep the last known value instead of blanking it out.
         setItemStatus: (
@@ -191,7 +303,7 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
           status,
           message = null,
           saEmail = null,
-          failureReason = null
+          statusReason = null
         ) =>
           set(
             state => ({
@@ -201,8 +313,9 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
                       ...item,
                       status,
                       message,
+                      statusReason,
+                      interrupted: false,
                       saEmail: saEmail ?? item.saEmail ?? null,
-                      failureReason: status === 'failed' ? failureReason : null,
                     }
                   : item
               ),
@@ -254,17 +367,7 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
 
         resetUploadState: () =>
           set(
-            state => ({
-              items: state.items.map(item => ({
-                ...item,
-                status: 'queued',
-                message: null,
-                failureReason: null,
-                bytesSent: undefined,
-                totalBytes: undefined,
-                saEmail: null,
-              })),
-            }),
+            state => ({ items: state.items.map(freshRow) }),
             undefined,
             'resetUploadState'
           ),
@@ -276,17 +379,7 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
               const ids = new Set(itemIds)
               return {
                 items: state.items.map(item =>
-                  ids.has(item.id)
-                    ? {
-                        ...item,
-                        status: 'queued',
-                        message: null,
-                        failureReason: null,
-                        bytesSent: undefined,
-                        totalBytes: undefined,
-                        saEmail: null,
-                      }
-                    : item
+                  ids.has(item.id) ? freshRow(item) : item
                 ),
               }
             },
@@ -301,17 +394,17 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
         resetStaleUploadState: () =>
           set(
             state => {
-              const inFlight = new Set(['preparing', 'uploading', 'paused'])
-              if (!state.items.some(item => inFlight.has(item.status ?? ''))) {
+              if (!state.items.some(item => IN_FLIGHT.has(item.status ?? ''))) {
                 return state
               }
               return {
                 items: state.items.map(item =>
-                  inFlight.has(item.status ?? '')
+                  IN_FLIGHT.has(item.status ?? '')
                     ? {
                         ...item,
                         status: 'queued' as const,
                         message: null,
+                        statusReason: null,
                         bytesSent: undefined,
                         totalBytes: undefined,
                       }
@@ -336,10 +429,8 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
                     ...item,
                     status: entry.status as LocalUploadStatus,
                     message: entry.message,
-                    failureReason:
-                      entry.status === 'failed'
-                        ? toFailureReason(entry.reason)
-                        : null,
+                    statusReason: toStatusReason(entry.reason),
+                    interrupted: false,
                     saEmail: entry.saEmail ?? item.saEmail ?? null,
                     bytesSent:
                       entry.totalBytes > 0 ? entry.bytesSent : item.bytesSent,
@@ -354,6 +445,7 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
                       ...item,
                       status: 'queued' as const,
                       message: null,
+                      statusReason: null,
                       bytesSent: undefined,
                       totalBytes: undefined,
                     }
@@ -368,10 +460,14 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
                 items.push({
                   id: entry.itemId,
                   path: entry.path,
-                  kind: entry.kind === 'folder' ? 'folder' : 'file',
+                  kind:
+                    entry.kind === 'folder' || entry.kind === 'drive'
+                      ? entry.kind
+                      : 'file',
                   addedAt: Date.now(),
                   status: entry.status as LocalUploadStatus,
                   message: entry.message,
+                  statusReason: toStatusReason(entry.reason),
                   saEmail: entry.saEmail,
                   bytesSent: entry.bytesSent,
                   totalBytes: entry.totalBytes,
@@ -381,6 +477,42 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
             },
             undefined,
             'applySnapshot'
+          ),
+
+        markInterrupted: () => {
+          const ids = get()
+            .items.filter(item => IN_FLIGHT.has(item.status ?? ''))
+            .map(item => item.id)
+          if (ids.length === 0) return ids
+          const interrupted = new Set(ids)
+          set(
+            state => ({
+              items: state.items.map(item =>
+                interrupted.has(item.id)
+                  ? { ...freshRow(item), interrupted: true }
+                  : item
+              ),
+            }),
+            undefined,
+            'markInterrupted'
+          )
+          return ids
+        },
+
+        clearInterrupted: itemIds =>
+          set(
+            state => {
+              const ids = new Set(itemIds)
+              return {
+                items: state.items.map(item =>
+                  ids.has(item.id) && item.interrupted
+                    ? { ...item, interrupted: false }
+                    : item
+                ),
+              }
+            },
+            undefined,
+            'clearInterrupted'
           ),
 
         remove: path =>
@@ -395,8 +527,8 @@ export const useLocalUploadQueue = create<LocalUploadQueueState>()(
         clear: () => set({ items: [] }, undefined, 'clear'),
       }),
       {
-        name: 'gdexplorer-upload-queue-session',
-        storage: createJSONStorage(() => sessionStorage),
+        name: 'gdexplorer-upload-queue-v2',
+        storage: createJSONStorage(() => localStorage),
         partialize: state => ({ items: state.items }),
       }
     ),

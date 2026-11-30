@@ -36,6 +36,15 @@ export interface AppPreferences {
    * restarts off.
    */
   restartSlowUploadsBelowMbps: number
+  /**
+   * When every service account is at its daily limit, wait for the first to
+   * free up and carry on, instead of stopping with "Limit reached".
+   */
+  autoResumeAfterLimit: boolean
+  /** Compare every finished upload with Drive by checksum. */
+  verifyUploads: boolean
+  /** Start uploads a quit or restart interrupted as soon as the app opens. */
+  resumeInterruptedOnLaunch: boolean
   destinationPresets: DestinationPreset[]
 }
 
@@ -70,5 +79,8 @@ export const defaultPreferences: AppPreferences = {
   rcloneExcludePatterns: [],
   rcloneExtraArgs: [],
   restartSlowUploadsBelowMbps: 25,
+  autoResumeAfterLimit: true,
+  verifyUploads: true,
+  resumeInterruptedOnLaunch: false,
   destinationPresets: [],
 }

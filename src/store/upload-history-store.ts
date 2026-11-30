@@ -21,6 +21,15 @@ export interface UploadHistoryEntry {
    */
   destinationFolderId: string | null
   destinationLabel: string | null
+  /**
+   * Set for a copy from a Drive link, whose `path` is `drive:<ID>`: what to
+   * add back to the queue on "Upload again".
+   */
+  driveSource?: {
+    id: string
+    isFolder: boolean
+    resourceKey: string | null
+  } | null
 }
 
 /**

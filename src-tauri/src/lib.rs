@@ -311,6 +311,8 @@ fn rclone_preferences(preferences: &AppPreferences) -> upload::rclone::RclonePre
         restart_slow_below_bytes_per_sec: f64::from(preferences.restart_slow_uploads_below_mbps)
             * 1_000_000.0
             / 8.0,
+        auto_resume_after_limit: preferences.auto_resume_after_limit,
+        verify_uploads: preferences.verify_uploads,
     }
 }
 
@@ -568,6 +570,35 @@ fn upload_snapshot() -> Vec<upload::events::ItemSnapshot> {
 #[tauri::command]
 fn forget_upload_items(args: ItemIdsArgs) {
     upload::events::forget(&args.item_ids);
+}
+
+/// How much each service account has uploaded today, and which are set aside
+/// at the daily limit.
+#[tauri::command]
+async fn account_usage(app: AppHandle) -> Result<Vec<upload::rclone::AccountUsage>, String> {
+    let preferences = load_preferences(app.clone()).await?;
+    let folder = preferences
+        .service_account_folder_path
+        .ok_or_else(|| "Service Account folder path is not set in Preferences.".to_string())?;
+    tokio::task::spawn_blocking(move || upload::rclone::account_usage_report(&app, &folder))
+        .await
+        .map_err(|e| format!("Could not read the accounts: {e}"))?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveDriveSourceArgs {
+    link: String,
+}
+
+/// What a pasted Drive link points at, for "Copy from Drive link".
+#[tauri::command]
+async fn resolve_drive_source(
+    app: AppHandle,
+    args: ResolveDriveSourceArgs,
+) -> Result<upload::rclone::DriveSource, String> {
+    let (_, service_account_folder) = rclone_context(app).await?;
+    upload::rclone::resolve_drive_source(&service_account_folder, &args.link).await
 }
 
 /// Walks the folder on a blocking thread: a big tree or a slow network drive
@@ -896,6 +927,17 @@ pub struct AppPreferences {
     /// Zero turns those restarts off.
     #[serde(default = "default_restart_slow_uploads_below_mbps")]
     pub restart_slow_uploads_below_mbps: u32,
+    /// When every service account is at its daily limit, wait for the first
+    /// to free up and carry on, instead of stopping with "Limit reached".
+    #[serde(default = "default_true")]
+    pub auto_resume_after_limit: bool,
+    /// Compare every finished upload with Drive by checksum.
+    #[serde(default = "default_true")]
+    pub verify_uploads: bool,
+    /// Start uploads that a quit or restart interrupted as soon as the app
+    /// opens again, instead of offering to.
+    #[serde(default)]
+    pub resume_interrupted_on_launch: bool,
     pub destination_presets: Vec<DestinationPreset>,
 }
 
@@ -931,6 +973,9 @@ impl Default for AppPreferences {
             rclone_exclude_patterns: Vec::new(),
             rclone_extra_args: Vec::new(),
             restart_slow_uploads_below_mbps: default_restart_slow_uploads_below_mbps(),
+            auto_resume_after_limit: true,
+            verify_uploads: true,
+            resume_interrupted_on_launch: false,
             destination_presets: Vec::new(),
         }
     }
@@ -938,6 +983,10 @@ impl Default for AppPreferences {
 
 fn default_restart_slow_uploads_below_mbps() -> u32 {
     25
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_rclone_retries() -> u16 {
@@ -1757,6 +1806,8 @@ pub fn run() {
             reset_account_limits,
             upload_snapshot,
             forget_upload_items,
+            account_usage,
+            resolve_drive_source,
             list_item_files,
             rclone_tools::install_rclone,
             rclone_tools::detect_rclone,
@@ -1783,6 +1834,7 @@ pub fn run() {
                     }
                 }
                 upload::rclone::kill_running_uploads();
+                upload::account_usage::flush();
             }
 
             // Clicking the Dock icon has to bring a hidden window back, or

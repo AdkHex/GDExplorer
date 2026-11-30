@@ -97,6 +97,24 @@ pub fn load(app: &AppHandle) {
     with_limits(Some(app), |_| ());
 }
 
+/// Wakes every upload waiting for an account to come free: the limits were
+/// cleared by hand. See `clear`.
+pub fn cleared() -> &'static tokio::sync::Notify {
+    static CLEARED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    CLEARED.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Unix seconds at which `sa_path` may upload again, while it is set aside.
+pub fn limited_until(sa_path: &Path) -> Option<u64> {
+    with_limits(None, |accounts| {
+        let now = now_secs();
+        accounts
+            .get(sa_path.to_string_lossy().as_ref())
+            .map(|hit_at| hit_at + TTL.as_secs())
+            .filter(|until| *until > now)
+    })
+}
+
 /// Whether `sa_path` hit the daily limit within the last `TTL`.
 pub fn is_limited(sa_path: &Path) -> bool {
     with_limits(None, |accounts| {
@@ -132,6 +150,7 @@ pub fn clear(app: &AppHandle) -> usize {
     });
     write(app, &HashMap::new());
     log::info!(target: "rclone", "sa.limits_cleared accounts={cleared}");
+    self::cleared().notify_waiters();
     cleared
 }
 

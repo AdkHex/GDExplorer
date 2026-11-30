@@ -28,7 +28,8 @@ function Harness() {
       onPauseSelected={() => undefined}
       onRemoveSelected={() => undefined}
       onRestartSelected={() => undefined}
-      onResetLimits={() => undefined}
+      onResetLimits={async () => undefined}
+      onAddDriveLinks={() => undefined}
       isUploading
     />
   )
@@ -124,5 +125,77 @@ describe('TransferTable cell stability', () => {
     expect(screen.getByTitle('Follows the destination in the sidebar')).toBe(
       trigger
     )
+  })
+})
+
+describe('TransferTable states', () => {
+  it('offers to resume uploads a restart interrupted', async () => {
+    const onStartSelected = vi.fn()
+    useLocalUploadQueue.setState({
+      items: [
+        {
+          id: '/a.mkv',
+          path: '/a.mkv',
+          kind: 'file',
+          addedAt: 0,
+          status: 'queued',
+          interrupted: true,
+        },
+      ],
+    })
+    render(
+      <TransferTable
+        isDropActive={false}
+        onBrowse={() => undefined}
+        onStartSelected={onStartSelected}
+        onPauseSelected={() => undefined}
+        onRemoveSelected={() => undefined}
+        onRestartSelected={() => undefined}
+        onResetLimits={async () => undefined}
+        onAddDriveLinks={() => undefined}
+        isUploading={false}
+      />
+    )
+    await settle()
+    expect(screen.getByText(/1 upload was interrupted/)).toBeInTheDocument()
+    expect(screen.getByText('Interrupted')).toBeInTheDocument()
+    act(() => {
+      screen.getByRole('button', { name: /Resume/ }).click()
+    })
+    expect(onStartSelected).toHaveBeenCalledWith(['/a.mkv'])
+  })
+
+  it('names a Drive copy and says when it waits for the daily limit', async () => {
+    useLocalUploadQueue.setState({
+      items: [
+        {
+          id: 'drive:abc123def456',
+          path: 'drive:abc123def456',
+          kind: 'drive',
+          name: 'Season 1',
+          sourceIsFolder: true,
+          addedAt: 0,
+          status: 'preparing',
+          statusReason: 'limit_wait',
+          message: 'Every service account has reached the limit.',
+        },
+        {
+          id: '/b.mkv',
+          path: '/b.mkv',
+          kind: 'file',
+          addedAt: 0,
+          status: 'done',
+          statusReason: 'verified',
+        },
+      ],
+    })
+    renderTable()
+    await settle()
+    expect(screen.getByText('Season 1')).toBeInTheDocument()
+    expect(screen.getByText('Waiting for daily limit')).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Try Season 1 now' })
+    ).toBeInTheDocument()
+    expect(screen.getByText('Verified')).toBeInTheDocument()
   })
 })

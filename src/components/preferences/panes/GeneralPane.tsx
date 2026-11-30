@@ -200,6 +200,15 @@ const GeneralPaneForm: React.FC<{
   const [closeToTray, setCloseToTray] = useState(
     () => preferences.closeToTray ?? false
   )
+  const [verifyUploads, setVerifyUploads] = useState(
+    () => preferences.verifyUploads ?? true
+  )
+  const [autoResumeAfterLimit, setAutoResumeAfterLimit] = useState(
+    () => preferences.autoResumeAfterLimit ?? true
+  )
+  const [resumeInterrupted, setResumeInterrupted] = useState(
+    () => preferences.resumeInterruptedOnLaunch ?? false
+  )
 
   const [destinationPresetsDraft, setDestinationPresetsDraft] = useState<
     DestinationPreset[]
@@ -657,6 +666,59 @@ const GeneralPaneForm: React.FC<{
           </div>
         </SettingsField>
 
+        <ToggleField
+          label="Verify uploads with checksums"
+          description="After each upload, compares every file with Drive by MD5 - the local files are read again, nothing is downloaded. Files that differ are uploaded once more, comparing checksums."
+          on="Checked after uploading"
+          off="Not checked"
+          checked={verifyUploads}
+          disabled={savePreferences.isPending}
+          onChange={checked => {
+            setVerifyUploads(checked)
+            savePreferences
+              .mutateAsync({ verifyUploads: checked })
+              .catch(() => setVerifyUploads(preferences.verifyUploads ?? true))
+          }}
+        />
+
+        <ToggleField
+          label="Carry on when the daily limit resets"
+          description="When every service account has reached Google's daily upload limit, uploads wait and carry on by themselves as soon as the first account frees up. Off, they stop with Limit reached and a Retry button."
+          on="Waits and carries on"
+          off="Stops at the limit"
+          checked={autoResumeAfterLimit}
+          disabled={savePreferences.isPending}
+          onChange={checked => {
+            setAutoResumeAfterLimit(checked)
+            savePreferences
+              .mutateAsync({ autoResumeAfterLimit: checked })
+              .catch(() =>
+                setAutoResumeAfterLimit(
+                  preferences.autoResumeAfterLimit ?? true
+                )
+              )
+          }}
+        />
+
+        <ToggleField
+          label="Resume interrupted uploads on launch"
+          description="Uploads cut off by quitting, a restart or a crash start again as soon as GDExplorer opens. Off, the list offers a Resume button instead. Files already in Drive are skipped either way."
+          on="Resumes by itself"
+          off="Asks first"
+          checked={resumeInterrupted}
+          disabled={savePreferences.isPending}
+          onChange={checked => {
+            setResumeInterrupted(checked)
+            savePreferences
+              .mutateAsync({ resumeInterruptedOnLaunch: checked })
+              .catch(() =>
+                setResumeInterrupted(
+                  preferences.resumeInterruptedOnLaunch ?? false
+                )
+              )
+          }}
+        />
+
         <SettingsField
           label="Notify when a batch finishes"
           description="Posts a system notification with the result. Only when the window is in the background - a window you are looking at gets the in-app message instead."
@@ -1078,6 +1140,39 @@ const GeneralPaneForm: React.FC<{
         </SettingsField>
       </AdvancedSection>
     </div>
+  )
+}
+
+/** An on/off preference, saved as soon as it is flipped. */
+function ToggleField({
+  label,
+  description,
+  on,
+  off,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string
+  description: string
+  on: string
+  off: string
+  checked: boolean
+  disabled: boolean
+  onChange: (checked: boolean) => void
+}) {
+  return (
+    <SettingsField label={label} description={description}>
+      <div className="flex items-center justify-between gap-4">
+        <p className="text-sm text-muted-foreground">{checked ? on : off}</p>
+        <Switch
+          checked={checked}
+          disabled={disabled}
+          aria-label={label}
+          onCheckedChange={onChange}
+        />
+      </div>
+    </SettingsField>
   )
 }
 
