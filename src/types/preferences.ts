@@ -30,6 +30,12 @@ export interface AppPreferences {
    * `--bind 0.0.0.0` to stay on IPv4.
    */
   rcloneExtraArgs: string[]
+  /**
+   * An upload slower than this (Mbps) may be restarted on a fresh connection
+   * or another service account; one at or above it never is. 0 turns those
+   * restarts off.
+   */
+  restartSlowUploadsBelowMbps: number
   destinationPresets: DestinationPreset[]
 }
 
@@ -63,5 +69,6 @@ export const defaultPreferences: AppPreferences = {
   rcloneBandwidthLimit: '',
   rcloneExcludePatterns: [],
   rcloneExtraArgs: [],
+  restartSlowUploadsBelowMbps: 25,
   destinationPresets: [],
 }

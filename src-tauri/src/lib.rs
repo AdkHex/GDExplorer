@@ -1,7 +1,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -32,6 +32,8 @@ struct UploadControl {
     tallies: std::sync::Arc<upload::scheduler::JobTallies>,
     /// True while the remote switch or the access password locks the app.
     service_rx: tokio::sync::watch::Receiver<bool>,
+    /// Item id -> restarts on another account requested so far.
+    restart_tx: tokio::sync::watch::Sender<HashMap<String, u64>>,
 }
 
 impl UploadControl {
@@ -44,6 +46,7 @@ impl UploadControl {
         let (pause_tx, _pause_rx) = tokio::sync::watch::channel(false);
         let (paused_items_tx, _paused_items_rx) = tokio::sync::watch::channel(HashSet::new());
         let (queue_tx, queue_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (restart_tx, _restart_rx) = tokio::sync::watch::channel(HashMap::new());
         (
             Self {
                 cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -52,9 +55,23 @@ impl UploadControl {
                 queue_tx,
                 tallies: std::sync::Arc::new(upload::scheduler::JobTallies::default()),
                 service_rx,
+                restart_tx,
             },
             queue_rx,
         )
+    }
+
+    /// Asks every running process of these items to stop and start again on
+    /// another service account.
+    fn restart_items(&self, item_ids: &[String]) {
+        if item_ids.is_empty() {
+            return;
+        }
+        self.restart_tx.send_modify(|generations| {
+            for id in item_ids {
+                *generations.entry(id.clone()).or_default() += 1;
+            }
+        });
     }
 
     fn cancel(&self) {
@@ -111,8 +128,8 @@ impl UploadControl {
                 item.destination_folder_id
             );
             self.tallies.record_enqueued();
-            let _ = app.emit(
-                "upload:item_status",
+            upload::events::emit_status(
+                app,
                 ItemStatusEvent {
                     item_id: item.id.clone(),
                     path: item.path.clone(),
@@ -120,6 +137,7 @@ impl UploadControl {
                     status: "preparing".to_string(),
                     message: None,
                     sa_email: None,
+                    reason: None,
                 },
             );
             self.queue_tx
@@ -135,6 +153,7 @@ impl UploadControl {
             pause_rx: self.pause_tx.subscribe(),
             paused_items_rx: self.paused_items_tx.subscribe(),
             service_rx: self.service_rx.clone(),
+            restart_rx: self.restart_tx.subscribe(),
         }
     }
 }
@@ -209,18 +228,17 @@ async fn start_upload(
 
     // Appending to a job that is already running is the whole point of keeping
     // the queue in the control handle: starting a second batch used to cancel
-    // the first one.
-    {
-        let guard = state.0.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            if existing.accepts_items() {
-                log::debug!(
-                    target: "rclone",
-                    "queue.appended_to_running_job items={}",
-                    queue_items.len()
-                );
-                return existing.enqueue(app, queue_items);
-            }
+    // the first one. One lock covers both the check and the new job, so two
+    // Starts landing together cannot both find no job and cancel each other.
+    let mut guard = state.0.lock().await;
+    if let Some(existing) = guard.as_ref() {
+        if existing.accepts_items() {
+            log::debug!(
+                target: "rclone",
+                "queue.appended_to_running_job items={}",
+                queue_items.len()
+            );
+            return existing.enqueue(app, queue_items);
         }
     }
 
@@ -231,13 +249,11 @@ async fn start_upload(
     let (control, queue_rx) = UploadControl::new(service_rx);
     let control_handle = control.handle();
     let tallies = control.tallies.clone();
-    {
-        let mut guard = state.0.lock().await;
-        if let Some(existing) = guard.take() {
-            existing.cancel();
-        }
-        *guard = Some(control.clone());
+    if let Some(existing) = guard.take() {
+        existing.cancel();
     }
+    *guard = Some(control.clone());
+    drop(guard);
 
     control.enqueue(app, queue_items)?;
 
@@ -291,6 +307,10 @@ fn rclone_preferences(preferences: &AppPreferences) -> upload::rclone::RclonePre
         bandwidth_limit: preferences.rclone_bandwidth_limit.clone(),
         exclude_patterns: preferences.rclone_exclude_patterns.clone(),
         extra_args: preferences.rclone_extra_args.clone(),
+        // Mbps (decimal megabits) to bytes per second.
+        restart_slow_below_bytes_per_sec: f64::from(preferences.restart_slow_uploads_below_mbps)
+            * 1_000_000.0
+            / 8.0,
     }
 }
 
@@ -508,8 +528,62 @@ async fn cancel_upload(state: State<'_, UploadControlState>) -> Result<(), Strin
     Ok(())
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemIdsArgs {
+    item_ids: Vec<String>,
+}
+
+/// Stops these uploads and starts them again straight away on another
+/// service account. Files already in Drive are skipped.
+#[tauri::command]
+async fn restart_items(
+    state: State<'_, UploadControlState>,
+    args: ItemIdsArgs,
+) -> Result<(), String> {
+    let guard = state.0.lock().await;
+    let Some(control) = guard.as_ref() else {
+        return Err("No upload is running".to_string());
+    };
+    log::info!(target: "rclone", "upload.restart_request ids={:?}", args.item_ids);
+    control.restart_items(&args.item_ids);
+    Ok(())
+}
+
+/// Forgets which service accounts hit the daily upload limit, so the next
+/// upload may use every account again. Returns how many were set aside.
+#[tauri::command]
+fn reset_account_limits(app: AppHandle) -> usize {
+    upload::account_limits::clear(&app)
+}
+
+/// The last known state of every item the backend has handled this run, so a
+/// reloaded window can pick up the uploads that kept going meanwhile.
+#[tauri::command]
+fn upload_snapshot() -> Vec<upload::events::ItemSnapshot> {
+    upload::events::snapshot()
+}
+
+/// Forgets items the UI removed, so a reload does not bring them back.
+#[tauri::command]
+fn forget_upload_items(args: ItemIdsArgs) {
+    upload::events::forget(&args.item_ids);
+}
+
+/// Walks the folder on a blocking thread: a big tree or a slow network drive
+/// would otherwise hold an async worker - and the uploads' output readers on
+/// it - for as long as the walk takes.
 #[tauri::command]
 async fn list_item_files(path: String, kind: LocalPathKind) -> Result<Vec<FileListEntry>, String> {
+    tokio::task::spawn_blocking(move || list_item_files_blocking(path, kind))
+        .await
+        .map_err(|e| format!("Could not list the folder: {e}"))?
+}
+
+fn list_item_files_blocking(
+    path: String,
+    kind: LocalPathKind,
+) -> Result<Vec<FileListEntry>, String> {
     let mut files = Vec::new();
     let path_buf = PathBuf::from(&path);
 
@@ -602,12 +676,23 @@ fn validate_max_concurrent_uploads(value: u8) -> Result<(), String> {
 }
 
 fn validate_upload_chunk_size_mib(value: u32) -> Result<(), String> {
-    // MiB, must be a multiple of 1 MiB; Drive requires chunk sizes aligned to 256KiB,
-    // and any whole MiB satisfies that.
-    if (1..=1024).contains(&value) {
+    // rclone refuses any other size with "chunk size: 100Mi isn't a power of
+    // two", so every upload would fail before sending a byte.
+    if (1..=1024).contains(&value) && value.is_power_of_two() {
         Ok(())
     } else {
-        Err("Invalid upload chunk size: must be between 1 and 1024 MiB".to_string())
+        Err(
+            "Invalid upload chunk size: must be a power of two between 1 and 1024 MiB (8, 16, 32, 64, 128, 256, 512 or 1024)"
+                .to_string(),
+        )
+    }
+}
+
+fn validate_restart_slow_uploads_below_mbps(value: u32) -> Result<(), String> {
+    if value <= 10_000 {
+        Ok(())
+    } else {
+        Err("Invalid slow-upload threshold: must be between 0 and 10000 Mbps".to_string())
     }
 }
 
@@ -624,6 +709,16 @@ fn validate_rclone_remote_name(name: &str) -> Result<(), String> {
         return Err("Invalid rclone remote name: must not be empty".to_string());
     }
     validate_string_input(name, 64, "Rclone remote name")?;
+    // The app adds the colon itself, so "gdrive:" became "gdrive::" and every
+    // listing and upload failed with an obscure rclone error.
+    let pattern = Regex::new(r"^[\p{L}\p{N}_.+@ -]+$")
+        .map_err(|e| format!("Regex compilation error: {e}"))?;
+    if !pattern.is_match(name) || name.starts_with(['-', ' ']) || name.ends_with(' ') {
+        return Err(
+            "Invalid rclone remote name: use letters, digits, spaces and _ . + @ - only (no colon)"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
@@ -796,6 +891,11 @@ pub struct AppPreferences {
     /// IPv4, `--drive-disable-http2=false`, and the like.
     #[serde(default)]
     pub rclone_extra_args: Vec<String>,
+    /// An upload moving slower than this (Mbps) may be restarted on a fresh
+    /// connection or another service account; one at or above it never is.
+    /// Zero turns those restarts off.
+    #[serde(default = "default_restart_slow_uploads_below_mbps")]
+    pub restart_slow_uploads_below_mbps: u32,
     pub destination_presets: Vec<DestinationPreset>,
 }
 
@@ -830,9 +930,14 @@ impl Default for AppPreferences {
             rclone_bandwidth_limit: String::new(),
             rclone_exclude_patterns: Vec::new(),
             rclone_extra_args: Vec::new(),
+            restart_slow_uploads_below_mbps: default_restart_slow_uploads_below_mbps(),
             destination_presets: Vec::new(),
         }
     }
+}
+
+fn default_restart_slow_uploads_below_mbps() -> u32 {
+    25
 }
 
 fn default_rclone_retries() -> u16 {
@@ -922,6 +1027,7 @@ async fn load_preferences(app: AppHandle) -> Result<AppPreferences, String> {
     })?;
 
     migrate_throughput_defaults(&mut preferences);
+    migrate_chunk_size(&mut preferences);
 
     log::info!("Successfully loaded preferences");
     Ok(preferences)
@@ -960,6 +1066,24 @@ fn migrate_throughput_defaults(preferences: &mut AppPreferences) {
     }
 }
 
+/// Rounds a saved chunk size down to a power of two. Earlier versions let any
+/// size through, and rclone fails every upload on one that is not.
+fn migrate_chunk_size(preferences: &mut AppPreferences) {
+    let size = preferences.upload_chunk_size_mib.clamp(1, 1024);
+    let fixed = if size.is_power_of_two() {
+        size
+    } else {
+        1 << (31 - size.leading_zeros())
+    };
+    if fixed != preferences.upload_chunk_size_mib {
+        log::info!(
+            "Upload chunk size {} MiB is not a power of two; using {fixed} MiB",
+            preferences.upload_chunk_size_mib
+        );
+        preferences.upload_chunk_size_mib = fixed;
+    }
+}
+
 #[tauri::command]
 async fn save_preferences(app: AppHandle, preferences: AppPreferences) -> Result<(), String> {
     // Validate theme value
@@ -967,6 +1091,7 @@ async fn save_preferences(app: AppHandle, preferences: AppPreferences) -> Result
     validate_speed_unit(&preferences.speed_unit)?;
     validate_max_concurrent_uploads(preferences.max_concurrent_uploads)?;
     validate_upload_chunk_size_mib(preferences.upload_chunk_size_mib)?;
+    validate_restart_slow_uploads_below_mbps(preferences.restart_slow_uploads_below_mbps)?;
     validate_rclone_path(&preferences.rclone_path)?;
     validate_rclone_remote_name(&preferences.rclone_remote_name)?;
     validate_rclone_transfers(preferences.rclone_transfers)?;
@@ -986,10 +1111,12 @@ async fn save_preferences(app: AppHandle, preferences: AppPreferences) -> Result
         format!("Failed to serialize preferences: {e}")
     })?;
 
-    // Write to a temporary file first, then rename (atomic operation)
+    // Write to a temporary file first, flushed to disk, then rename: a
+    // rename that reaches the disk before the data left an empty
+    // preferences.json after a power cut, and every setting was lost.
     let temp_path = prefs_path.with_extension("tmp");
 
-    std::fs::write(&temp_path, json_content).map_err(|e| {
+    write_durably(&temp_path, json_content.as_bytes()).map_err(|e| {
         log::error!("Failed to write preferences file: {e}");
         format!("Failed to write preferences file: {e}")
     })?;
@@ -1001,6 +1128,14 @@ async fn save_preferences(app: AppHandle, preferences: AppPreferences) -> Result
 
     log::info!("Successfully saved preferences to {prefs_path:?}");
     Ok(())
+}
+
+/// Writes `bytes` to `path` and flushes them to the disk before returning.
+fn write_durably(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// The platform's default alert sound. Windows parses this name into its
@@ -1334,6 +1469,13 @@ fn clear_log_entries() {
 
 #[tauri::command]
 async fn classify_paths(paths: Vec<String>) -> Vec<ClassifiedPath> {
+    // A stat on a disconnected network drive can take seconds.
+    tokio::task::spawn_blocking(move || classify_paths_blocking(paths))
+        .await
+        .unwrap_or_default()
+}
+
+fn classify_paths_blocking(paths: Vec<String>) -> Vec<ClassifiedPath> {
     paths
         .into_iter()
         .map(|path| {
@@ -1611,6 +1753,10 @@ pub fn run() {
             pause_items,
             resolve_item_links,
             cancel_upload,
+            restart_items,
+            reset_account_limits,
+            upload_snapshot,
+            forget_upload_items,
             list_item_files,
             rclone_tools::install_rclone,
             rclone_tools::detect_rclone,
@@ -1624,6 +1770,21 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|_app, _event| {
+            // Quitting - from the tray, by closing the window, or to install
+            // an update - used to leave every rclone running: uploading
+            // unseen, or frozen mid-pause on macOS, and the next launch sent
+            // the same files again beside them.
+            if let tauri::RunEvent::Exit = _event {
+                if let Some(state) = _app.try_state::<UploadControlState>() {
+                    if let Ok(mut guard) = state.0.try_lock() {
+                        if let Some(control) = guard.take() {
+                            control.cancel();
+                        }
+                    }
+                }
+                upload::rclone::kill_running_uploads();
+            }
+
             // Clicking the Dock icon has to bring a hidden window back, or
             // close-to-tray would leave the app reachable only from the menu
             // bar.
@@ -1706,6 +1867,40 @@ mod tests {
         migrate_throughput_defaults(&mut prefs);
         assert_eq!(prefs.rclone_transfers, 4);
         assert_eq!(prefs.rclone_checkers, 4);
+    }
+
+    #[test]
+    fn a_chunk_size_rclone_would_refuse_is_rejected_and_repaired() {
+        assert!(validate_upload_chunk_size_mib(128).is_ok());
+        assert!(validate_upload_chunk_size_mib(100).is_err());
+        assert!(validate_upload_chunk_size_mib(2048).is_err());
+
+        let mut prefs = AppPreferences {
+            upload_chunk_size_mib: 100,
+            ..AppPreferences::default()
+        };
+        migrate_chunk_size(&mut prefs);
+        assert_eq!(prefs.upload_chunk_size_mib, 64);
+        let mut prefs = AppPreferences {
+            upload_chunk_size_mib: 1000,
+            ..AppPreferences::default()
+        };
+        migrate_chunk_size(&mut prefs);
+        assert_eq!(prefs.upload_chunk_size_mib, 512);
+    }
+
+    #[test]
+    fn a_remote_name_with_a_colon_is_refused() {
+        assert!(validate_rclone_remote_name("gdrive").is_ok());
+        assert!(validate_rclone_remote_name("my drive_2").is_ok());
+        assert!(validate_rclone_remote_name("gdrive:").is_err());
+        assert!(validate_rclone_remote_name("-x").is_err());
+    }
+
+    #[test]
+    fn preferences_from_an_older_version_get_the_slow_upload_default() {
+        let prefs: AppPreferences = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(prefs.restart_slow_uploads_below_mbps, 25);
     }
 
     #[test]

@@ -36,6 +36,9 @@ export function summarizeQueue(
   let speedBytesPerSec = 0
   let isActive = false
   let etaPending = false
+  // Bytes still to move. Failed and paused items are left out: they are not
+  // going anywhere, and counting them put "18m left" on a 100-second upload.
+  let remaining = 0
 
   for (const item of items) {
     const status = item.status ?? 'queued'
@@ -58,6 +61,9 @@ export function summarizeQueue(
     // A finished item counts as fully sent even if the last progress event
     // undershot its total, so the bar reaches 100% when the batch is done.
     sentBytes += state === 'completed' ? total : Math.min(sent, total)
+    if (state === 'uploading' || state === 'queued') {
+      remaining += Math.max(0, total - Math.min(sent, total))
+    }
 
     if (state === 'uploading') {
       isActive = true
@@ -76,7 +82,6 @@ export function summarizeQueue(
   }
 
   const percent = totalBytes > 0 ? (sentBytes / totalBytes) * 100 : 0
-  const remaining = Math.max(0, totalBytes - sentBytes)
   const etaSeconds =
     isActive && !etaPending && speedBytesPerSec > 0
       ? remaining / speedBytesPerSec

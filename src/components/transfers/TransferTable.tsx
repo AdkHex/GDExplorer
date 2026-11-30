@@ -1,6 +1,7 @@
 import {
   type KeyboardEvent,
   type MouseEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -83,6 +84,8 @@ import {
   PauseIcon,
   PlayIcon,
   PlusIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
   UploadCloudIcon,
   XIcon,
 } from 'lucide-react'
@@ -98,10 +101,13 @@ import {
  * app's 1000px minimum window width with the sidebar open.
  */
 const GRID_COLUMNS =
-  'grid grid-cols-[28px_minmax(140px,2fr)_96px_minmax(110px,1.2fr)_88px_64px_76px_60px_52px] items-center gap-x-2.5 px-3'
+  'grid grid-cols-[28px_minmax(140px,2fr)_96px_minmax(110px,1.2fr)_88px_64px_76px_60px_68px] items-center gap-x-2.5 px-3'
 
 /** Status of an upload held until the machine has memory free for it. */
 const WAITING_FOR_MEMORY = 'Waiting for memory'
+
+/** Status of an item stopped because every account hit the daily limit. */
+const LIMIT_REACHED = 'Limit reached'
 
 function getPathName(path: string): string {
   const normalized = path.replace(/[/\\]+$/g, '')
@@ -152,6 +158,8 @@ interface TransferRowData {
   bytesSent: number | null
   saEmail: string | null
   error: string | null
+  /** Set when every service account hit the daily upload limit. */
+  limitReached: boolean
   progressPct: number
   progressState: TransferState
   statusLabel: string
@@ -166,6 +174,8 @@ export function TransferTable({
   onStartSelected,
   onPauseSelected,
   onRemoveSelected,
+  onRestartSelected,
+  onResetLimits,
   isUploading,
 }: {
   isDropActive: boolean
@@ -173,6 +183,10 @@ export function TransferTable({
   onStartSelected: (itemIds: string[]) => void
   onPauseSelected: (itemIds: string[]) => void
   onRemoveSelected: (itemIds: string[]) => void
+  /** Restart running uploads straight away on another service account. */
+  onRestartSelected: (itemIds: string[]) => void
+  /** Let every account upload again after the daily limit. */
+  onResetLimits: () => void
   isUploading: boolean
 }) {
   const items = useLocalUploadQueue(s => s.items)
@@ -343,8 +357,11 @@ export function TransferTable({
 
       // The backend gives a preparing item a message only when it is holding
       // the upload until there is memory for it (src-tauri upload/memory.rs).
-      const statusLabel =
-        runtime === 'preparing' && progressState === 'uploading'
+      const limitReached =
+        runtime === 'failed' && item.failureReason === 'limit'
+      const statusLabel = limitReached
+        ? LIMIT_REACHED
+        : runtime === 'preparing' && progressState === 'uploading'
           ? item.message
             ? WAITING_FOR_MEMORY
             : 'Preparing'
@@ -377,6 +394,7 @@ export function TransferTable({
         bytesSent: item.bytesSent ?? null,
         saEmail: item.saEmail ?? null,
         error: item.message ?? null,
+        limitReached,
         progressPct,
         progressState,
         statusLabel,
@@ -442,6 +460,20 @@ export function TransferTable({
   }, [onRemoveSelected])
   const removeSelected = useCallback(
     (itemIds: string[]) => onRemoveSelectedRef.current(itemIds),
+    []
+  )
+  const onStartSelectedRef = useRef(onStartSelected)
+  const onRestartSelectedRef = useRef(onRestartSelected)
+  useEffect(() => {
+    onStartSelectedRef.current = onStartSelected
+    onRestartSelectedRef.current = onRestartSelected
+  }, [onStartSelected, onRestartSelected])
+  const retryItems = useCallback(
+    (itemIds: string[]) => onStartSelectedRef.current(itemIds),
+    []
+  )
+  const restartItems = useCallback(
+    (itemIds: string[]) => onRestartSelectedRef.current(itemIds),
     []
   )
   const lastIndexRef = useRef<number | null>(null)
@@ -799,6 +831,31 @@ export function TransferTable({
               ) : (
                 <span className="size-5" aria-hidden="true" />
               )}
+              {item.status === 'failed' ? (
+                <RowActionButton
+                  label={
+                    item.limitReached
+                      ? `Retry ${item.name} (lets every account upload again)`
+                      : `Retry ${item.name}`
+                  }
+                  tooltip={
+                    item.limitReached
+                      ? 'Retry - lets every account upload again'
+                      : 'Retry'
+                  }
+                  onClick={() => retryItems([item.id])}
+                >
+                  <RotateCcwIcon className="size-3.5" />
+                </RowActionButton>
+              ) : item.status === 'uploading' ? (
+                <RowActionButton
+                  label={`Restart ${item.name} on another account`}
+                  tooltip="Restart on another account"
+                  onClick={() => restartItems([item.id])}
+                >
+                  <RefreshCwIcon className="size-3.5" />
+                </RowActionButton>
+              ) : null}
               {removable ? (
                 <RemoveButton item={item} onRemove={removeSelected} />
               ) : null}
@@ -814,6 +871,8 @@ export function TransferTable({
       setItemsDestination,
       copyItemLink,
       removeSelected,
+      retryItems,
+      restartItems,
     ]
   )
 
@@ -863,6 +922,11 @@ export function TransferTable({
       ),
     [targetRows]
   )
+  const restartTargets = useMemo(
+    () => targetRows.filter(row => row.status === 'uploading'),
+    [targetRows]
+  )
+  const hasLimited = rows.some(row => row.limitReached)
   const removableSelected = useMemo(
     () =>
       rows.filter(
@@ -1112,6 +1176,21 @@ export function TransferTable({
                 <LinkIcon />
                 Copy all links
               </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={restartTargets.length === 0}
+                onSelect={() =>
+                  onRestartSelected(restartTargets.map(r => r.id))
+                }
+              >
+                <RefreshCwIcon />
+                Restart on another account
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={onResetLimits}>
+                <RotateCcwIcon />
+                {hasLimited
+                  ? 'Reset daily limits (some items hit them)'
+                  : 'Reset daily limits'}
+              </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={removableSelected.length === 0}
@@ -1156,6 +1235,10 @@ export function TransferTable({
                 setClearPending(true)
                 try {
                   await invoke('cancel_upload')
+                  // Or a reload would bring the cleared rows back.
+                  await invoke('forget_upload_items', {
+                    args: { itemIds: items.map(item => item.id) },
+                  })
                 } catch {
                   // ignore; UI state still clears
                 } finally {
@@ -1624,6 +1707,41 @@ function CustomDestinationDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+function RowActionButton({
+  label,
+  tooltip,
+  onClick,
+  children,
+}: {
+  label: string
+  tooltip: string
+  onClick: () => void
+  children: ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          onClick={event => {
+            event.stopPropagation()
+            onClick()
+          }}
+          className={cn(
+            'flex size-5 items-center justify-center rounded text-muted-foreground transition-colors',
+            'hover:bg-accent hover:text-foreground',
+            'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50'
+          )}
+          aria-label={label}
+        >
+          {children}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="left">{tooltip}</TooltipContent>
+    </Tooltip>
   )
 }
 

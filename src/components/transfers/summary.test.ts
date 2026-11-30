@@ -62,4 +62,19 @@ describe('summarizeQueue', () => {
     expect(summary.speedBytesPerSec).toBe(50 * MIB)
     expect(summary.etaSeconds).toBeNull()
   })
+
+  it('leaves failed items out of the time left', () => {
+    // A 10 GB item failed at 0% while 1 GB uploads at 10 MiB/s: the time left
+    // is the 1 GB, not the 11.
+    const failed: LocalUploadItem = {
+      ...uploading('f', 0, 10 * 1024 * MIB),
+      status: 'failed',
+    }
+    const summary = summarizeQueue(
+      [uploading('a', 0, 1000 * MIB), failed],
+      { a: { speedBytesPerSec: 10 * MIB, etaSeconds: 100 } },
+      {}
+    )
+    expect(summary.etaSeconds).toBe(100)
+  })
 })

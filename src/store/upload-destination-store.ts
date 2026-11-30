@@ -104,7 +104,9 @@ export const useUploadDestinationStore = create<UploadDestinationState>()(
             destinationError: false,
             destinationName: null,
             destinationPath: [],
-            hasUserSetDestination: false,
+            // Clearing is a choice too: false let the first preset come back
+            // on its own as soon as any preset changed.
+            hasUserSetDestination: true,
           },
           undefined,
           'clearDestination'

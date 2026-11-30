@@ -52,7 +52,11 @@ export function ProgressBar({
 function formatPercent(pct: number): string {
   // Avoid showing a misleading "100%" while the last bytes are still in flight.
   if (pct >= 100) return '100%'
-  return `${pct >= 10 ? pct.toFixed(0) : pct.toFixed(1)}%`
+  // Floored, not rounded: toFixed(0) turned 99.5% into "100%" while the last
+  // bytes were still in flight.
+  return pct >= 10
+    ? `${Math.floor(pct)}%`
+    : `${(Math.floor(pct * 10) / 10).toFixed(1)}%`
 }
 
 function clamp(n: number, min: number, max: number) {

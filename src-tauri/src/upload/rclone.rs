@@ -1,6 +1,7 @@
+use crate::upload::account_limits;
 use crate::upload::events::{
-    CompletedEvent, FileListEntry, FileListEvent, FileProgressEvent, ItemStatusEvent,
-    ProgressEvent, Summary,
+    self, CompletedEvent, FileListEntry, FileListEvent, FileProgressEvent, ItemStatusEvent,
+    ProgressEvent, Summary, REASON_LIMIT,
 };
 use crate::upload::memory::{self, MemoryBudget};
 use crate::upload::scheduler::{
@@ -39,6 +40,9 @@ pub struct RclonePreferences {
     /// Extra flags for the upload command, one per line; each line is split
     /// on whitespace, so `--bind 0.0.0.0` is two arguments.
     pub extra_args: Vec<String>,
+    /// A process moving at this many bytes per second or faster is never
+    /// restarted for crawling; zero turns those restarts off. See `speed_watch`.
+    pub restart_slow_below_bytes_per_sec: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +64,9 @@ struct Job {
     sa_tick: Arc<AtomicU64>,
     /// Spots a process crawling on a bad flow or account, see `speed_watch`.
     watch: Arc<SpeedWatch>,
+    /// Whether a crawling process may be restarted at all (the user can turn
+    /// it off).
+    auto_restart: bool,
     /// Items accepted but not finished; a small job has accounts to spare for
     /// racing them, see `run_on_best_account`.
     tallies: Arc<JobTallies>,
@@ -119,13 +126,21 @@ impl Drop for RunningProcess<'_> {
 /// `MAX_RESTART_STREAK`. A run that went well for longer starts a new streak.
 struct RestartBudget {
     streak: u32,
+    /// Restarts for crawling over the item's whole run. Each one re-sends the
+    /// files in flight, so a long upload that keeps slowing down now stops
+    /// being restarted after `MAX_RESTARTS` instead of starting over forever.
+    total: u32,
     run_started: Instant,
 }
+
+/// Most restarts for crawling one item or fan-out group gets, in all.
+const MAX_RESTARTS: u32 = 4;
 
 impl RestartBudget {
     fn new() -> Self {
         Self {
             streak: 0,
+            total: 0,
             run_started: Instant::now(),
         }
     }
@@ -133,7 +148,7 @@ impl RestartBudget {
     /// Marks the start of a run. Whether it may be restarted for crawling.
     fn starting(&mut self) -> bool {
         self.run_started = Instant::now();
-        self.streak < MAX_RESTART_STREAK
+        self.streak < MAX_RESTART_STREAK && self.total < MAX_RESTARTS
     }
 
     /// The run was stopped for crawling. A rerun that crawled again straight
@@ -141,6 +156,7 @@ impl RestartBudget {
     fn restarted(&mut self, watch: &SpeedWatch) {
         let quick = self.run_started.elapsed() < FUTILE_RUN;
         let was_rerun = self.streak > 0;
+        self.total += 1;
         self.streak = if quick { self.streak + 1 } else { 1 };
         if quick && was_rerun {
             watch.restart_was_futile(Instant::now());
@@ -161,6 +177,11 @@ enum StopReason {
     Restart,
     /// Another account proved faster for this upload. See `AccountRace`.
     Lost,
+    /// The account hit Google's daily upload limit; the upload carries on on
+    /// another one. See `account_limits`.
+    DailyLimit,
+    /// The user asked for the upload to be restarted on another account.
+    Switch,
 }
 
 /// Internal sentinel error meaning "this item was paused, run it again once it
@@ -174,6 +195,21 @@ const RESTART: &str = "__gdexplorer_restart__";
 /// Internal sentinel error meaning "another lane of the race won; nothing to
 /// do". Never surfaced to the UI.
 const LOST: &str = "__gdexplorer_lost__";
+
+/// Internal sentinel error meaning "the account ran out of daily upload
+/// allowance; run it again on another". Never surfaced to the UI.
+const LIMIT_HIT: &str = "__gdexplorer_limit_hit__";
+
+/// Internal sentinel error meaning "the user asked for another account; run
+/// it again". Never surfaced to the UI.
+const SWITCH: &str = "__gdexplorer_switch__";
+
+/// Internal sentinel error meaning "every account is at its daily upload
+/// limit". The worker reports it with `ALL_LIMITED_MESSAGE`.
+const ALL_LIMITED: &str = "__gdexplorer_all_limited__";
+
+/// What an item stopped by `ALL_LIMITED` says.
+const ALL_LIMITED_MESSAGE: &str = "Every service account has reached Google's daily upload limit (about 750 GB per account per day). Retry once a limit resets or after adding accounts: files already in Drive are skipped.";
 
 /// Internal prefix meaning "rclone itself crashed - most often out of memory -
 /// run it again". The failure message follows it, for when the reruns run out.
@@ -224,10 +260,17 @@ pub async fn run_rclone_job(
             account.slow_marks = 1;
         }
     }
-    if !recently_slow.is_empty() {
+    // Accounts that hit the daily upload limit lately are skipped for uploads
+    // until it resets; see `account_limits`.
+    account_limits::load(&app);
+    let limited = sa_files
+        .iter()
+        .filter(|account| account_limits::is_limited(&account.path))
+        .count();
+    if !recently_slow.is_empty() || limited > 0 {
         log::info!(
             target: "rclone",
-            "sa.pool_loaded accounts={} recently_slow={}",
+            "sa.pool_loaded accounts={} recently_slow={} daily_limited={limited}",
             sa_files.len(),
             recently_slow.len()
         );
@@ -241,8 +284,11 @@ pub async fn run_rclone_job(
         memory.total_mib()
     );
 
-    let watch = SpeedWatch::new();
-    watch.seed_link_record(speed_record::load(&app));
+    let floor = prefs.restart_slow_below_bytes_per_sec;
+    let watch = SpeedWatch::with_absolute_floor(floor);
+    let record = speed_record::load(&app);
+    watch.seed_link_record(record.best_bytes_per_sec);
+    watch.seed_process_record(record.best_process_bytes_per_sec);
     let job = Arc::new(Job {
         app: app.clone(),
         control: control.clone(),
@@ -250,6 +296,7 @@ pub async fn run_rclone_job(
         sa_pool: Arc::new(Mutex::new(sa_files)),
         sa_tick: Arc::new(AtomicU64::new(0)),
         watch: Arc::new(watch),
+        auto_restart: floor > 0.0,
         tallies: tallies.clone(),
         folder_lock: Mutex::new(()),
         memory,
@@ -287,45 +334,49 @@ pub async fn run_rclone_job(
                     // queue so it can simply be started again.
                     Err(err) if control.is_canceled() || err == CANCELED => {
                         tallies.canceled.fetch_add(1, Ordering::Relaxed);
-                        let _ = app.emit(
-                            "upload:item_status",
-                            ItemStatusEvent {
-                                item_id: item.id.clone(),
-                                path: item.path.clone(),
-                                kind: item.kind.clone(),
-                                status: "queued".to_string(),
-                                message: None,
-                                sa_email: None,
-                            },
-                        );
+                        emit_item_status(&app, &item, "queued", None, None);
                     }
-                    Err(err) => {
-                        tallies.failed.fetch_add(1, Ordering::Relaxed);
-                        let _ = app.emit(
-                            "upload:item_status",
+                    // Not a failure either: nothing is wrong with the item,
+                    // and a retry carries on where it stopped.
+                    Err(err) if err == ALL_LIMITED => {
+                        tallies.limited.fetch_add(1, Ordering::Relaxed);
+                        events::emit_status(
+                            &app,
                             ItemStatusEvent {
                                 item_id: item.id.clone(),
                                 path: item.path.clone(),
                                 kind: item.kind.clone(),
                                 status: "failed".to_string(),
-                                message: Some(err),
+                                message: Some(ALL_LIMITED_MESSAGE.to_string()),
                                 sa_email: None,
+                                reason: Some(REASON_LIMIT.to_string()),
                             },
                         );
+                    }
+                    Err(err) => {
+                        tallies.failed.fetch_add(1, Ordering::Relaxed);
+                        emit_item_status(&app, &item, "failed", Some(err), None);
                     }
                 }
 
                 // What this job achieved is the yardstick for the next one.
-                speed_record::save(&app, job.watch.link_record());
+                speed_record::save(
+                    &app,
+                    speed_record::SpeedRecord {
+                        best_bytes_per_sec: job.watch.link_record(),
+                        best_process_bytes_per_sec: job.watch.process_record(),
+                    },
+                );
 
                 // The batch is finished when the last accepted item settles.
                 // Anything queued after this point starts a fresh batch, so the
                 // tallies are cleared once reported.
                 if tallies.record_finished() {
                     let (total, succeeded, failed, canceled) = tallies.snapshot();
+                    let limited = tallies.limited.load(Ordering::Relaxed) as u32;
                     log::info!(
                         target: "rclone",
-                        "queue.batch_complete total={total} succeeded={succeeded} failed={failed} canceled={canceled}"
+                        "queue.batch_complete total={total} succeeded={succeeded} failed={failed} canceled={canceled} limited={limited}"
                     );
                     let _ = app.emit(
                         "upload:completed",
@@ -335,6 +386,7 @@ pub async fn run_rclone_job(
                                 succeeded,
                                 failed,
                                 canceled,
+                                limited,
                             },
                         },
                     );
@@ -408,6 +460,9 @@ async fn run_rclone_for_item(
     let root_folder = tokio::sync::OnceCell::new();
     let mut budget = RestartBudget::new();
     let mut crash_reruns = 0;
+    // One carry across every run, so a rerun's progress picks up from what
+    // the earlier runs already put in Drive instead of dropping to zero.
+    let progress = ItemProgress::direct();
     loop {
         let should_pause = control.is_held(&item.id);
         let initial_status = if should_pause { "paused" } else { "uploading" };
@@ -419,28 +474,18 @@ async fn run_rclone_for_item(
             item.path,
             should_pause
         );
-        let _ = app.emit(
-            "upload:item_status",
-            ItemStatusEvent {
-                item_id: item.id.clone(),
-                path: item.path.clone(),
-                kind: item.kind.clone(),
-                status: initial_status.to_string(),
-                message: None,
-                sa_email: None,
-            },
-        );
+        emit_item_status(app, item, initial_status, None, None);
 
         wait_if_paused(control, &item.id).await?;
         let root_id = root_folder
             .get_or_try_init(|| item_root_folder(job, item))
             .await?;
 
-        let may_restart = budget.starting();
+        let may_restart = budget.starting() && job.auto_restart;
         let (sa_path, result) = run_on_best_account(
             job,
             item,
-            ItemProgress::Direct,
+            progress.clone(),
             root_id,
             None,
             raceable,
@@ -448,18 +493,21 @@ async fn run_rclone_for_item(
         )
         .await?;
         match result {
-            Err(err) if err == PAUSE_RESTART => continue,
+            Err(err) if err == PAUSE_RESTART || err == LIMIT_HIT || err == SWITCH => {
+                progress.restarting().await;
+            }
             Err(err) if err == RESTART => {
                 budget.restarted(&job.watch);
                 mark_slow(&job.sa_pool, &sa_path).await;
                 slow_accounts::note(&job.app, &sa_path);
-                continue;
+                progress.restarting().await;
             }
             Err(err) if err.starts_with(CRASHED) => {
                 let failure = &err[CRASHED.len()..];
                 if !rerun_after_crash(item, failure, &mut crash_reruns).await {
                     return Err(failure.to_string());
                 }
+                progress.restarting().await;
             }
             other => return other,
         }
@@ -524,6 +572,9 @@ fn raceable(relative: &[String], total_bytes: u64) -> bool {
 #[derive(Default)]
 struct RaceState {
     bytes: Vec<u64>,
+    /// Lanes that stopped on their own - their account hit the daily limit -
+    /// and so cannot be kept.
+    withdrawn: Vec<bool>,
     winner: Option<usize>,
     /// The winner announces itself to the UI once, on its first reading
     /// after the decision.
@@ -544,6 +595,7 @@ impl AccountRace {
             started: now,
             state: std::sync::Mutex::new(RaceState {
                 bytes: vec![0; lanes],
+                withdrawn: vec![false; lanes],
                 ..RaceState::default()
             }),
         }
@@ -553,13 +605,27 @@ impl AccountRace {
         self.state.lock().expect("race poisoned")
     }
 
-    fn leader(bytes: &[u64]) -> usize {
-        bytes
+    /// The lane with the most bytes among those still in the race.
+    fn leader(state: &RaceState) -> Option<usize> {
+        state
+            .bytes
             .iter()
             .enumerate()
+            .filter(|(lane, _)| !state.withdrawn.get(*lane).copied().unwrap_or(false))
             .max_by_key(|(lane, b)| (**b, std::cmp::Reverse(*lane)))
             .map(|(lane, _)| lane)
-            .unwrap_or(0)
+    }
+
+    /// The lane stopped on its own and cannot be kept. Its bytes no longer
+    /// count, so the race goes to one of the lanes still running.
+    fn withdraw(&self, lane: usize) {
+        let mut state = self.lock();
+        if let Some(flag) = state.withdrawn.get_mut(lane) {
+            *flag = true;
+        }
+        if let Some(bytes) = state.bytes.get_mut(lane) {
+            *bytes = 0;
+        }
     }
 
     /// Records a lane's byte counter and calls the race once it can be
@@ -573,7 +639,9 @@ impl AccountRace {
             *slot = (*slot).max(bytes);
         }
         let elapsed = now.duration_since(self.started);
-        let leader = Self::leader(&state.bytes);
+        let Some(leader) = Self::leader(&state) else {
+            return;
+        };
         let lead = state.bytes[leader];
         let decisive = elapsed >= RACE_EARLY_CALL
             && lead > 0
@@ -638,7 +706,11 @@ impl AccountRace {
 #[derive(Clone)]
 enum ItemProgress {
     /// This process owns the item and emits its status and progress directly.
-    Direct,
+    /// `carry` maps a rerun's readings back onto the first run's total, the
+    /// same way `FolderAggregator` does for a group.
+    Direct {
+        carry: Arc<std::sync::Mutex<PartState>>,
+    },
     /// Part of a folder fan-out: forward progress to the aggregator so the
     /// folder's total is the sum of every group, and let the coordinator emit
     /// status and completion.
@@ -649,6 +721,16 @@ enum ItemProgress {
 }
 
 impl ItemProgress {
+    fn direct() -> Self {
+        ItemProgress::Direct {
+            carry: Arc::default(),
+        }
+    }
+
+    fn is_direct(&self) -> bool {
+        matches!(self, ItemProgress::Direct { .. })
+    }
+
     async fn report(
         &self,
         app: &AppHandle,
@@ -658,10 +740,34 @@ impl ItemProgress {
         speed: Option<u64>,
     ) {
         match self {
-            ItemProgress::Direct => emit_progress(app, item, bytes, total, speed).await,
+            ItemProgress::Direct { carry } => {
+                let (bytes, total) = {
+                    let mut state = carry.lock().unwrap_or_else(|e| e.into_inner());
+                    let mapped = match state.carried_total {
+                        Some(carried) => carried_reading(carried, state.latest, bytes, total),
+                        None => (bytes, total),
+                    };
+                    state.latest = (mapped.0, mapped.1, speed);
+                    mapped
+                };
+                emit_progress(app, item, bytes, total, speed).await;
+            }
             ItemProgress::Fanout { aggregator, part } => {
                 aggregator.update(*part, bytes, total, speed).await;
             }
+        }
+    }
+
+    /// Called before the process is run again, for whatever reason.
+    async fn restarting(&self) {
+        match self {
+            ItemProgress::Direct { carry } => {
+                let mut state = carry.lock().unwrap_or_else(|e| e.into_inner());
+                if state.carried_total.is_none() && state.latest.1 > 0 {
+                    state.carried_total = Some(state.latest.1);
+                }
+            }
+            ItemProgress::Fanout { aggregator, part } => aggregator.restarting(*part).await,
         }
     }
 }
@@ -1005,7 +1111,10 @@ async fn item_root_folder(job: &Job, item: &QueueItemInput) -> Result<String, St
 /// One attempt of `item_root_folder`, on one service account.
 async fn find_or_create_item_folder(job: &Job, item: &QueueItemInput) -> Result<String, String> {
     let name = item_folder_name(item);
-    let (sa_path, _) = select_service_account(&job.sa_pool, &job.sa_tick).await?;
+    // A listing or a mkdir uploads nothing, so an account at its daily
+    // upload limit does for it.
+    let (sa_path, _) =
+        select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Metadata).await?;
     let find = || find_child_folder(&job.prefs, &sa_path, &item.destination_folder_id, name);
 
     if let Some(id) = find().await? {
@@ -1084,21 +1193,8 @@ async fn run_folder_fanout(
     let group_count = groups.len();
 
     let should_pause = control.is_held(&item.id);
-    let _ = app.emit(
-        "upload:item_status",
-        ItemStatusEvent {
-            item_id: item.id.clone(),
-            path: item.path.clone(),
-            kind: item.kind.clone(),
-            status: if should_pause {
-                "paused".to_string()
-            } else {
-                "uploading".to_string()
-            },
-            message: None,
-            sa_email: None,
-        },
-    );
+    let status = if should_pause { "paused" } else { "uploading" };
+    emit_item_status(app, item, status, None, None);
 
     wait_if_paused(control, &item.id).await?;
     let root_id = item_root_folder(job, item).await?;
@@ -1132,12 +1228,15 @@ async fn run_folder_fanout(
 
     let mut failures: Vec<String> = Vec::new();
     let mut canceled = false;
+    let mut limited = false;
     for task in tasks {
         match task.await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 if err == CANCELED || control.is_canceled() {
                     canceled = true;
+                } else if err == ALL_LIMITED {
+                    limited = true;
                 } else if !failures.contains(&err) {
                     failures.push(err);
                 }
@@ -1148,6 +1247,19 @@ async fn run_folder_fanout(
 
     if canceled || control.is_canceled() {
         return Err(CANCELED.to_string());
+    }
+    // A retry once the limit lifts redoes whatever else failed too, so the
+    // limit is what the item says.
+    if limited {
+        if !failures.is_empty() {
+            log::warn!(
+                target: "rclone",
+                "upload.limited_with_failures id={} failures={}",
+                item.id,
+                failures.join("; ")
+            );
+        }
+        return Err(ALL_LIMITED.to_string());
     }
     if !failures.is_empty() {
         let mut detail = failures.join("; ");
@@ -1162,17 +1274,7 @@ async fn run_folder_fanout(
         "upload.done id={} status=ok groups={group_count}",
         item.id
     );
-    let _ = app.emit(
-        "upload:item_status",
-        ItemStatusEvent {
-            item_id: item.id.clone(),
-            path: item.path.clone(),
-            kind: item.kind.clone(),
-            status: "done".to_string(),
-            message: None,
-            sa_email: None,
-        },
-    );
+    emit_item_status(app, item, "done", None, None);
     Ok(())
 }
 
@@ -1195,7 +1297,7 @@ async fn run_rclone_group(
             aggregator: aggregator.clone(),
             part,
         };
-        let may_restart = budget.starting();
+        let may_restart = budget.starting() && job.auto_restart;
         let (sa_path, result) = run_on_best_account(
             job,
             item,
@@ -1207,7 +1309,9 @@ async fn run_rclone_group(
         )
         .await?;
         match result {
-            Err(err) if err == PAUSE_RESTART => continue,
+            Err(err) if err == PAUSE_RESTART || err == LIMIT_HIT || err == SWITCH => {
+                aggregator.restarting(part).await;
+            }
             Err(err) if err == RESTART => {
                 budget.restarted(&job.watch);
                 mark_slow(&job.sa_pool, &sa_path).await;
@@ -1249,7 +1353,15 @@ async fn run_on_best_account(
     may_restart: bool,
 ) -> Result<(PathBuf, Result<(), String>), String> {
     let lanes = {
-        let pool = job.sa_pool.lock().await.len();
+        // Only accounts with upload allowance left can take a lane; racing
+        // fewer than there are lanes would put two lanes on one account.
+        let pool = job
+            .sa_pool
+            .lock()
+            .await
+            .iter()
+            .filter(|account| !account_limits::is_limited(&account.path))
+            .count();
         let outstanding = job.tallies.outstanding.load(Ordering::Relaxed);
         if raceable && outstanding <= RACE_MAX_OUTSTANDING {
             RACE_LANES.min(pool)
@@ -1259,7 +1371,8 @@ async fn run_on_best_account(
     };
 
     if lanes < 2 {
-        let (sa_path, sa_email) = select_service_account(&job.sa_pool, &job.sa_tick).await?;
+        let (sa_path, sa_email) =
+            select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Upload).await?;
         let result = run_rclone_command(
             job,
             &sa_path,
@@ -1277,7 +1390,7 @@ async fn run_on_best_account(
 
     let mut accounts = Vec::with_capacity(lanes);
     for _ in 0..lanes {
-        accounts.push(select_service_account(&job.sa_pool, &job.sa_tick).await?);
+        accounts.push(select_service_account(&job.sa_pool, &job.sa_tick, Purpose::Upload).await?);
     }
     log::info!(
         target: "rclone",
@@ -1398,6 +1511,8 @@ async fn run_rclone_command(
         sa_path.to_string_lossy()
     );
     let args = build_rclone_args(prefs, item, root_id, sa_path, files_from);
+    // A restart the user asks for from here on stops this process.
+    let restart_generation = control.restart_generation(&item.id);
 
     // Admitted only once the memory it can use is free, and holding it until
     // the process exits; see `memory`. Until then the item says it is waiting,
@@ -1442,21 +1557,16 @@ async fn run_rclone_command(
     }
     let _running = job.running.start(&item.id);
 
-    if (held || matches!(progress, ItemProgress::Direct)) && shown(&race) {
-        let _ = app.emit(
-            "upload:item_status",
-            ItemStatusEvent {
-                item_id: item.id.clone(),
-                path: item.path.clone(),
-                kind: item.kind.clone(),
-                status: "uploading".to_string(),
-                message: None,
-                sa_email: match progress {
-                    ItemProgress::Direct => sa_email.clone(),
-                    ItemProgress::Fanout { .. } => None,
-                },
-            },
-        );
+    // A fan-out group says so too: after a Windows pause or a service lock
+    // the item was left showing "paused", and nothing else set it back while
+    // its groups uploaded again.
+    if shown(&race) {
+        let account = if progress.is_direct() {
+            sa_email.clone()
+        } else {
+            None
+        };
+        emit_item_status(app, item, "uploading", None, account);
     }
 
     let mut command = build_rclone_command(&prefs.rclone_path, &args);
@@ -1476,6 +1586,8 @@ async fn run_rclone_command(
     let pid = child
         .id()
         .ok_or_else(|| "Failed to get rclone process id".to_string())?;
+    // Known to the app's exit handler, so quitting does not leave it running.
+    let _tracked = TrackedProcess::new(pid);
 
     let (done_tx, done_rx) = watch::channel(false);
     // The monitor observes pause/cancel but does not own the child, so it asks
@@ -1486,6 +1598,7 @@ async fn run_rclone_command(
         control.clone(),
         item.clone(),
         pid,
+        restart_generation,
         stop_tx,
         done_rx,
     ));
@@ -1525,6 +1638,20 @@ async fn run_rclone_command(
                 log::debug!(target: "rclone", "{}", line);
 
                 if let Some(message) = extract_log_error(&line) {
+                    // The account is out of daily allowance: every further
+                    // chunk would fail the same way, so move on at once.
+                    if stop_reason == StopReason::None && is_daily_limit_error(&message) {
+                        log::warn!(
+                            target: "rclone",
+                            "upload.daily_limit id={} pid={} sa={}",
+                            item.id,
+                            pid,
+                            sa_path.to_string_lossy()
+                        );
+                        stop_reason = StopReason::DailyLimit;
+                        stopped = true;
+                        stop_child(&mut child, pid, item, stop_reason).await;
+                    }
                     if !error_lines.contains(&message) {
                         if error_lines.len() == 5 {
                             error_lines.remove(0);
@@ -1607,18 +1734,8 @@ async fn run_rclone_command(
                         } else if race.take_announcement(*lane) {
                             // The winner takes over the row from the first
                             // lane, account and all.
-                            if let ItemProgress::Direct = progress {
-                                let _ = app.emit(
-                                    "upload:item_status",
-                                    ItemStatusEvent {
-                                        item_id: item.id.clone(),
-                                        path: item.path.clone(),
-                                        kind: item.kind.clone(),
-                                        status: "uploading".to_string(),
-                                        message: None,
-                                        sa_email: sa_email.clone(),
-                                    },
-                                );
+                            if progress.is_direct() {
+                                emit_item_status(app, item, "uploading", None, sa_email.clone());
                             }
                         }
                     }
@@ -1674,6 +1791,24 @@ async fn run_rclone_command(
     if stop_reason == StopReason::Lost {
         return Err(LOST.to_string());
     }
+    if stop_reason == StopReason::Switch {
+        log::info!(
+            target: "rclone",
+            "upload.switch id={} from_sa={}",
+            item.id,
+            sa_path.to_string_lossy()
+        );
+        return Err(SWITCH.to_string());
+    }
+    if stop_reason == StopReason::DailyLimit
+        || (!status.success() && error_lines.iter().any(|line| is_daily_limit_error(line)))
+    {
+        account_limits::mark(app, sa_path);
+        if let Some((race, lane)) = &race {
+            race.withdraw(*lane);
+        }
+        return Err(LIMIT_HIT.to_string());
+    }
 
     if status.success() {
         log::info!(
@@ -1686,18 +1821,8 @@ async fn run_rclone_command(
             // lanes stop before they can finish a second copy.
             race.finished(*lane);
         }
-        if let ItemProgress::Direct = progress {
-            let _ = app.emit(
-                "upload:item_status",
-                ItemStatusEvent {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    kind: item.kind.clone(),
-                    status: "done".to_string(),
-                    message: None,
-                    sa_email,
-                },
-            );
+        if progress.is_direct() {
+            emit_item_status(app, item, "done", None, sa_email);
         }
         return Ok(());
     }
@@ -1720,15 +1845,27 @@ async fn run_rclone_command(
 
 /// Shows an item as waiting for memory instead of uploading. See `memory`.
 fn emit_hold(app: &AppHandle, item: &QueueItemInput, hold: memory::Hold) {
-    let _ = app.emit(
-        "upload:item_status",
+    emit_item_status(app, item, "preparing", Some(hold.to_string()), None);
+}
+
+/// Emits an item-level status through the registry the UI resyncs from.
+fn emit_item_status(
+    app: &AppHandle,
+    item: &QueueItemInput,
+    status: &str,
+    message: Option<String>,
+    sa_email: Option<String>,
+) {
+    events::emit_status(
+        app,
         ItemStatusEvent {
             item_id: item.id.clone(),
             path: item.path.clone(),
             kind: item.kind.clone(),
-            status: "preparing".to_string(),
-            message: Some(hold.to_string()),
-            sa_email: None,
+            status: status.to_string(),
+            message,
+            sa_email,
+            reason: None,
         },
     );
 }
@@ -1791,6 +1928,26 @@ fn extract_log_error(line: &str) -> Option<String> {
     })
 }
 
+/// Whether an rclone error says the account has used up Google's daily upload
+/// allowance (about 750 GB). rclone recognises it by this exact message and,
+/// with `--drive-stop-on-upload-limit`, gives up at once with "Received
+/// upload limit error". A storage error is not about the account - the shared
+/// drive is full, or the destination is not in a shared drive at all - so
+/// another account would fail the same way, and it is left out: marking every
+/// account in turn would only lock them all out for a day.
+fn is_daily_limit_error(message: &str) -> bool {
+    if is_storage_error(message) {
+        return false;
+    }
+    message.contains("User rate limit exceeded., userRateLimitExceeded")
+        || message.contains("Received upload limit error")
+}
+
+fn is_storage_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("storagequotaexceeded") || lower.contains("storage quota")
+}
+
 /// The line itself when it is part of a Go crash headline - `panic: ...`,
 /// `fatal error: ...` and the lines the runtime prints beside them.
 ///
@@ -1843,6 +2000,16 @@ fn describe_failure(
         detail = detail.chars().take(MAX_ERROR_DETAIL).collect::<String>() + "…";
     }
 
+    // Drive's own wording for this is easy to misread as "the account is full".
+    if error_lines
+        .iter()
+        .any(|line| line.contains("do not have storage quota"))
+    {
+        detail.push_str(
+            " - the destination is not inside a shared drive. Service accounts have no storage of their own, so they can only upload into shared drives.",
+        );
+    }
+
     let code = match status.code() {
         Some(code) => format!("exit code {code}"),
         None => "terminated by signal".to_string(),
@@ -1870,8 +2037,8 @@ async fn emit_progress(
         total,
         speed
     );
-    let _ = app.emit(
-        "upload:progress",
+    events::emit_progress(
+        app,
         ProgressEvent {
             item_id: item.id.clone(),
             path: item.path.clone(),
@@ -1907,6 +2074,7 @@ async fn monitor_pause_state(
     control: UploadControlHandle,
     item: QueueItemInput,
     pid: u32,
+    restart_generation: u64,
     stop_tx: watch::Sender<StopReason>,
     mut done_rx: watch::Receiver<bool>,
 ) {
@@ -1915,7 +2083,9 @@ async fn monitor_pause_state(
     let mut pause_all_rx = control.pause_rx.clone();
     let mut paused_items_rx = control.paused_items_rx.clone();
     let mut service_rx = control.service_rx.clone();
+    let mut restart_rx = control.restart_rx.clone();
     let mut service_open = true;
+    let mut restart_open = true;
     let mut is_paused = false;
 
     loop {
@@ -1929,6 +2099,13 @@ async fn monitor_pause_state(
             break;
         }
 
+        // The user asked for this upload to start again on another account.
+        if control.restart_generation(&item.id) != restart_generation {
+            log::info!(target: "rclone", "upload.switch_requested id={}", item.id);
+            let _ = stop_tx.send(StopReason::Switch);
+            break;
+        }
+
         // The remote switch stops rclone outright on every platform instead of
         // suspending it: a lock can last hours, and a suspended upload's
         // connections would not survive that anyway. The worker runs it again
@@ -1939,17 +2116,7 @@ async fn monitor_pause_state(
                 "upload.service_lock stopping child id={}",
                 item.id
             );
-            let _ = app.emit(
-                "upload:item_status",
-                ItemStatusEvent {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    kind: item.kind.clone(),
-                    status: "paused".to_string(),
-                    message: None,
-                    sa_email: None,
-                },
-            );
+            emit_item_status(&app, &item, "paused", None, None);
             let _ = stop_tx.send(StopReason::PauseRestart);
             break;
         }
@@ -1964,21 +2131,8 @@ async fn monitor_pause_state(
                 is_paused
             );
 
-            let _ = app.emit(
-                "upload:item_status",
-                ItemStatusEvent {
-                    item_id: item.id.clone(),
-                    path: item.path.clone(),
-                    kind: item.kind.clone(),
-                    status: if is_paused {
-                        "paused".to_string()
-                    } else {
-                        "uploading".to_string()
-                    },
-                    message: None,
-                    sa_email: None,
-                },
-            );
+            let status = if is_paused { "paused" } else { "uploading" };
+            emit_item_status(&app, &item, status, None, None);
 
             #[cfg(unix)]
             {
@@ -2011,6 +2165,9 @@ async fn monitor_pause_state(
                 // A closed channel would be ready forever and spin this loop.
                 service_open = changed.is_ok();
             }
+            changed = restart_rx.changed(), if restart_open => {
+                restart_open = changed.is_ok();
+            }
             _ = done_rx.changed() => {}
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
@@ -2019,6 +2176,10 @@ async fn monitor_pause_state(
 
 /// Build an rclone command with piped output, hiding the console window on
 /// Windows so the app does not flash a terminal for every invocation.
+///
+/// The child is killed when its handle is dropped. Every short call runs under
+/// `tokio::time::timeout`, which drops the handle when it fires: without this
+/// a listing that timed out kept running, and each "Check again" added one.
 pub(crate) fn build_rclone_command(rclone_path: &str, args: &[String]) -> Command {
     #[cfg(windows)]
     let command = {
@@ -2030,7 +2191,9 @@ pub(crate) fn build_rclone_command(rclone_path: &str, args: &[String]) -> Comman
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
-        Command::from(std_command)
+        let mut command = Command::from(std_command);
+        command.kill_on_drop(true);
+        command
     };
     #[cfg(not(windows))]
     let command = {
@@ -2038,10 +2201,67 @@ pub(crate) fn build_rclone_command(rclone_path: &str, args: &[String]) -> Comman
         command
             .args(args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         command
     };
     command
+}
+
+/// PIDs of the upload processes running now. Quitting the app used to leave
+/// them running - uploading on unseen, or frozen mid-pause on macOS - and the
+/// next launch then sent the same files again beside them.
+fn tracked_pids() -> std::sync::MutexGuard<'static, HashSet<u32>> {
+    static PIDS: std::sync::OnceLock<std::sync::Mutex<HashSet<u32>>> = std::sync::OnceLock::new();
+    PIDS.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keeps a PID in `tracked_pids` while the process it names runs.
+struct TrackedProcess(u32);
+
+impl TrackedProcess {
+    fn new(pid: u32) -> Self {
+        tracked_pids().insert(pid);
+        Self(pid)
+    }
+}
+
+impl Drop for TrackedProcess {
+    fn drop(&mut self) {
+        tracked_pids().remove(&self.0);
+    }
+}
+
+/// Stops every upload process still running. Called as the app exits.
+pub fn kill_running_uploads() {
+    let pids: Vec<u32> = tracked_pids().drain().collect();
+    for pid in pids {
+        log::info!(target: "rclone", "app.exit killing rclone pid={pid}");
+        kill_pid(pid);
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    // A paused (stopped) process has to be resumed to act on the signal.
+    let _ = resume_process(pid);
+    let _ = signal_process(pid, libc::SIGKILL);
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    // SAFETY: the handle is checked before use and closed after it.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
 }
 
 /// Runs rclone to completion. Newer callers use this instead of repeating the
@@ -2747,6 +2967,10 @@ fn build_rclone_args(
         sa_path.to_string_lossy().to_string(),
         "--retries".to_string(),
         prefs.retries.to_string(),
+        // Google's daily upload limit is fatal straight away instead of being
+        // retried for minutes; the account is set aside and the upload goes
+        // on on the next one. See `account_limits`.
+        "--drive-stop-on-upload-limit".to_string(),
     ];
 
     let bandwidth_limit = prefs.bandwidth_limit.trim();
@@ -2852,9 +3076,19 @@ fn read_service_account_email(path: &Path) -> Result<Option<String>, String> {
     Ok(parsed.client_email)
 }
 
+/// What an account is picked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Purpose {
+    /// Uploading, which needs daily upload allowance left.
+    Upload,
+    /// Listing or creating a folder, which any account can do.
+    Metadata,
+}
+
 async fn select_service_account(
     pool: &Arc<Mutex<Vec<ServiceAccountFile>>>,
     tick: &Arc<AtomicU64>,
+    purpose: Purpose,
 ) -> Result<(PathBuf, Option<String>), String> {
     let mut guard = pool.lock().await;
     if guard.is_empty() {
@@ -2862,13 +3096,17 @@ async fn select_service_account(
     }
 
     // Least recently used, except that an account which has crawled comes
-    // after every account that has not. See `mark_slow`.
+    // after every account that has not (see `mark_slow`), and an account at
+    // its daily upload limit is not used for uploads at all.
     let best_idx = guard
         .iter()
         .enumerate()
+        .filter(|(_, entry)| {
+            purpose == Purpose::Metadata || !account_limits::is_limited(&entry.path)
+        })
         .min_by_key(|(_, entry)| (entry.slow_marks, entry.last_used))
         .map(|(idx, _)| idx)
-        .expect("pool is not empty");
+        .ok_or_else(|| ALL_LIMITED.to_string())?;
 
     let next = tick.fetch_add(1, Ordering::Relaxed) + 1;
     guard[best_idx].last_used = next;
@@ -3370,6 +3608,7 @@ mod tests {
             bandwidth_limit: String::new(),
             exclude_patterns: exclude_patterns.iter().map(|p| p.to_string()).collect(),
             extra_args: Vec::new(),
+            restart_slow_below_bytes_per_sec: 0.0,
         }
     }
 
@@ -3630,6 +3869,65 @@ mod tests {
         }
         assert!(!rerun_after_crash(&item, "rclone crashed", &mut reruns).await);
         assert_eq!(reruns, MAX_CRASH_RERUNS);
+    }
+
+    #[test]
+    fn the_daily_upload_limit_is_told_apart_from_other_403s() {
+        // As rclone logs it, with and without --drive-stop-on-upload-limit.
+        assert!(is_daily_limit_error(
+            "movie.mkv: Failed to copy: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
+        ));
+        assert!(is_daily_limit_error(
+            "Google drive root '': Received upload limit error: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded"
+        ));
+        // The per-100-seconds request limit is transient; rclone retries it.
+        assert!(!is_daily_limit_error(
+            "googleapi: Error 403: User Rate Limit Exceeded. Rate of requests for user exceed configured project quota., userRateLimitExceeded"
+        ));
+        // Storage is not about the account: switching would not help.
+        assert!(!is_daily_limit_error(
+            "Received upload limit error: googleapi: Error 403: Service Accounts do not have storage quota., storageQuotaExceeded"
+        ));
+        assert!(!is_daily_limit_error(
+            "googleapi: Error 404: File not found"
+        ));
+    }
+
+    #[test]
+    fn a_withdrawn_lane_cannot_win_the_race() {
+        let start = Instant::now();
+        let race = AccountRace::new(2, start);
+        race.report(0, 900 * MIB, start + Duration::from_secs(5));
+        race.report(1, 100 * MIB, start + Duration::from_secs(5));
+        // Lane 0 hit the daily limit and stopped.
+        race.withdraw(0);
+        race.report(1, 200 * MIB, start + RACE_TRIAL);
+        assert_eq!(race.winner(), Some(1));
+        assert!(race.lost(0));
+    }
+
+    #[test]
+    fn a_storage_error_says_where_the_upload_has_to_go() {
+        let status = std::process::ExitStatus::default();
+        let message = describe_failure(
+            &status,
+            &["googleapi: Error 403: Service Accounts do not have storage quota., storageQuotaExceeded".to_string()],
+            &[],
+            &[],
+        );
+        assert!(message.contains("not inside a shared drive"), "{message}");
+    }
+
+    #[test]
+    fn uploads_stop_at_the_daily_limit_instead_of_retrying() {
+        let args = build_rclone_args(
+            &test_prefs(&[]),
+            &test_item(),
+            "ROOT",
+            Path::new("/sa/one.json"),
+            None,
+        );
+        assert!(args.iter().any(|arg| arg == "--drive-stop-on-upload-limit"));
     }
 
     #[test]

@@ -138,9 +138,12 @@ function PasswordForm({ lock }: { lock: ServiceLock }) {
   const [wait, setWait] = useState(lock.retryAfterSecs ?? 0)
   const input = useRef<HTMLInputElement>(null)
 
+  // Every new lock state restarts the countdown. Keyed on the number alone,
+  // a second lockout that published the same number never started one, and
+  // Unlock stayed enabled only to be refused.
   useEffect(() => {
     setWait(lock.retryAfterSecs ?? 0)
-  }, [lock.retryAfterSecs])
+  }, [lock])
 
   useEffect(() => {
     if (wait <= 0) return

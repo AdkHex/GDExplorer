@@ -15,14 +15,25 @@
 //!   an eighth of the best rate any single transfer has sustained lately, while
 //!   another process is demonstrably fine right now. The link is proven good,
 //!   so the loss of a restart is worth it whatever the progress.
-//! * **On an idle link.** The whole job moves at under an eighth of the best
-//!   rate the link has delivered - lately in this job, or ever on this
-//!   machine (the *link record*, which the app keeps across runs so a lone
-//!   file has something to be judged against) - and so does this process.
-//!   Nothing proves the link is still that fast, so this only fires while
-//!   there is at most half a file to lose, and a restart that turns out
-//!   futile pauses the rule for a while: the link itself has slowed, and
-//!   thrashing would only re-send files for nothing.
+//! * **On an idle link.** The process moves at under an eighth of the best
+//!   rate a *single process* has sustained - lately in this job, or ever on
+//!   this machine (the *process record*, kept across runs so a lone file has
+//!   something to be judged against) - and the whole job moves at under an
+//!   eighth of the best the link has delivered. Nothing proves the link is
+//!   still that fast, so this only fires while there is at most half a file to
+//!   lose, and a restart that turns out futile pauses the rule for a while:
+//!   the link itself has slowed, and thrashing would only re-send files for
+//!   nothing.
+//!
+//! The idle-link rule used to compare a lone process with the *whole job's*
+//! best. Google caps every account on its own, so a fan-out over ten accounts
+//! sets a link record no single account can reach, and every lone file after
+//! it - 200 Mbps and all - was "crawling" and restarted from scratch. A
+//! process is now held only to what one process has done.
+//!
+//! On top of both rules, a process at or above the *absolute floor* (the
+//! user's "restart uploads slower than" setting) is never restarted, however
+//! fast the yardsticks are.
 //!
 //! A process with a transfer too young to judge, or one about to finish, is
 //! left alone until the next reading.
@@ -99,12 +110,20 @@ struct State {
     /// Best whole-job rate this machine has ever sustained, seeded from the
     /// previous runs and raised by this one. Never ages out.
     link_record: f64,
+    /// Best rate a single process has sustained, by minute of the job.
+    process_by_minute: BTreeMap<u64, f64>,
+    /// Best rate a single process has ever sustained on this machine, seeded
+    /// from the previous runs. The yardstick for a lone process.
+    process_record: f64,
     idle_rule_paused_until: Option<Instant>,
     started: Option<Instant>,
 }
 
 pub struct SpeedWatch {
     state: Mutex<State>,
+    /// Bytes per second at or above which a process is never restarted. Zero
+    /// leaves only the relative rules.
+    absolute_floor: f64,
 }
 
 impl Default for SpeedWatch {
@@ -132,8 +151,15 @@ fn record(by_minute: &mut BTreeMap<u64, f64>, minute: u64, rate: f64, ttl: Durat
 
 impl SpeedWatch {
     pub fn new() -> Self {
+        Self::with_absolute_floor(0.0)
+    }
+
+    /// A watch that never restarts a process moving at `bytes_per_sec` or
+    /// faster.
+    pub fn with_absolute_floor(bytes_per_sec: f64) -> Self {
         Self {
             state: Mutex::new(State::default()),
+            absolute_floor: bytes_per_sec.max(0.0),
         }
     }
 
@@ -163,6 +189,22 @@ impl SpeedWatch {
     /// The best whole-job rate seen so far, seeded or measured, for saving.
     pub fn link_record(&self) -> f64 {
         self.state.lock().expect("speed watch poisoned").link_record
+    }
+
+    /// Seeds the single-process record from what earlier runs achieved.
+    pub fn seed_process_record(&self, bytes_per_sec: f64) {
+        let mut state = self.state.lock().expect("speed watch poisoned");
+        if bytes_per_sec > state.process_record {
+            state.process_record = bytes_per_sec;
+        }
+    }
+
+    /// The best single-process rate seen so far, seeded or measured, for saving.
+    pub fn process_record(&self) -> f64 {
+        self.state
+            .lock()
+            .expect("speed watch poisoned")
+            .process_record
     }
 
     /// A restarted process crawled again straight away: the link itself has
@@ -221,6 +263,17 @@ impl SpeedWatch {
                 rate,
                 TRANSFER_REFERENCE_TTL,
             );
+            // Measured over a full window, so the process's own rate is a
+            // fair yardstick for other processes too.
+            record(
+                &mut state.process_by_minute,
+                minute,
+                report.rate,
+                LINK_REFERENCE_TTL,
+            );
+            if report.rate > state.process_record {
+                state.process_record = report.rate;
+            }
         }
         state.latest.insert(stream, report);
         let fresh = |report: &Report| now.duration_since(report.at) <= SAMPLE_GAP_LIMIT;
@@ -259,6 +312,11 @@ impl SpeedWatch {
             }
         }
 
+        // Fast enough in absolute terms: never worth throwing work away for.
+        if self.absolute_floor > 0.0 && report.rate >= self.absolute_floor {
+            return false;
+        }
+
         // Beside a healthy process.
         let best_transfer = best_within(&state.transfer_by_minute, minute, TRANSFER_REFERENCE_TTL);
         let transfer_floor = CRAWL_FRACTION * best_transfer;
@@ -271,17 +329,31 @@ impl SpeedWatch {
             }
         }
 
-        // On an idle link.
+        // On an idle link. The process is held to what one process has done,
+        // the job to what the whole link has.
+        let best_process = best_within(&state.process_by_minute, minute, LINK_REFERENCE_TTL)
+            .max(state.process_record);
         let best_link =
             best_within(&state.link_by_minute, minute, LINK_REFERENCE_TTL).max(state.link_record);
+        let process_floor = CRAWL_FRACTION * best_process;
         let link_floor = CRAWL_FRACTION * best_link;
         let paused = state
             .idle_rule_paused_until
             .is_some_and(|until| now < until);
-        best_link > 0.0
+        // A process still in its first window counts as nothing in the job's
+        // rate, so the first of a batch to be measured saw its siblings as
+        // idle, the job as slow, and was restarted. The job is judged only
+        // once every process running has been measured.
+        let job_measured = state
+            .latest
+            .values()
+            .filter(|r| fresh(r))
+            .all(|r| r.best_transfer.is_some());
+        best_process > 0.0
             && !paused
+            && job_measured
             && job_rate < link_floor
-            && report.rate < link_floor
+            && report.rate < process_floor
             && most_sent <= IDLE_LINK_LOSS_CAP
     }
 }
@@ -377,6 +449,7 @@ mod tests {
         // this machine did before is the yardstick instead.
         let watch = SpeedWatch::new();
         watch.seed_link_record(38.0 * MIB as f64);
+        watch.seed_process_record(38.0 * MIB as f64);
         let start = Instant::now();
         let slow = watch.open_stream();
         let mut verdict = false;
@@ -411,6 +484,96 @@ mod tests {
             60 * MIB,
         );
         assert_eq!(watch.link_record(), 60.0 * MIB as f64);
+    }
+
+    #[test]
+    fn a_lone_fast_file_is_not_held_to_a_many_account_link_record() {
+        // Ten accounts in parallel once moved 400 MiB/s, but one account
+        // tops out near 40 MiB/s. A lone file at 25 MB/s (200 Mbps) used to be
+        // judged against the 400 and restarted from scratch.
+        let watch = SpeedWatch::new();
+        watch.seed_link_record(400.0 * MIB as f64);
+        watch.seed_process_record(40.0 * MIB as f64);
+        let start = Instant::now();
+        let lone = watch.open_stream();
+        assert!(!feed(
+            &watch,
+            lone,
+            "movie.mkv",
+            50 * 1024 * MIB,
+            start,
+            0,
+            180,
+            24 * MIB
+        ));
+    }
+
+    #[test]
+    fn nothing_at_or_above_the_absolute_floor_is_restarted() {
+        // The same crawl as `a_process_that_never_got_going...`, but the user
+        // set the floor below it: 2 MiB/s counts as fast enough.
+        let watch = SpeedWatch::with_absolute_floor(MIB as f64);
+        let start = Instant::now();
+        let fast = watch.open_stream();
+        feed(&watch, fast, "a.mkv", 4000 * MIB, start, 0, 65, 60 * MIB);
+        watch.close_stream(fast);
+        let slow = watch.open_stream();
+        assert!(!feed(
+            &watch,
+            slow,
+            "b.mkv",
+            8 * 1024 * MIB,
+            start,
+            70,
+            135,
+            2 * MIB
+        ));
+
+        // Below the floor the usual rules apply again.
+        let watch = SpeedWatch::with_absolute_floor(4.0 * MIB as f64);
+        let fast = watch.open_stream();
+        feed(&watch, fast, "a.mkv", 4000 * MIB, start, 0, 65, 60 * MIB);
+        watch.close_stream(fast);
+        let slow = watch.open_stream();
+        assert!(feed(
+            &watch,
+            slow,
+            "b.mkv",
+            8 * 1024 * MIB,
+            start,
+            70,
+            135,
+            2 * MIB
+        ));
+    }
+
+    #[test]
+    fn many_processes_sharing_a_link_are_not_crawling() {
+        // One process alone did 40 MiB/s; ten now share the same link at 4
+        // MiB/s each. Each is under an eighth of the single-process best, but
+        // the job as a whole is not slow, so nobody is restarted.
+        let watch = SpeedWatch::new();
+        watch.seed_process_record(40.0 * MIB as f64);
+        watch.seed_link_record(40.0 * MIB as f64);
+        let start = Instant::now();
+        let streams: Vec<u64> = (0..10).map(|_| watch.open_stream()).collect();
+        let mut verdict = false;
+        for sec in 0..=120 {
+            let t = start + Duration::from_secs(sec);
+            for (i, stream) in streams.iter().enumerate() {
+                let name = format!("f{i}");
+                verdict |= watch.observe(
+                    *stream,
+                    &[Transfer {
+                        name: &name,
+                        bytes: sec * 4 * MIB,
+                        size: 8 * 1024 * MIB,
+                    }],
+                    t,
+                );
+            }
+        }
+        assert!(!verdict);
     }
 
     #[test]

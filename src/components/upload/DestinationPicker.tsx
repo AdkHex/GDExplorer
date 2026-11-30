@@ -340,7 +340,11 @@ export function DestinationPicker() {
         }
       />
 
+      {/* Remounted per opening: it is opened by setting `open`, which never
+          calls onOpenChange(true), so text typed and cancelled last time
+          (or a stale link) was still in the field. */}
       <PasteLinkDialog
+        key={pasteOpen ? 'open' : 'closed'}
         open={pasteOpen}
         onOpenChange={setPasteOpen}
         initialValue={destinationUrl}

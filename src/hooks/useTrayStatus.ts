@@ -4,6 +4,7 @@ import { summarizeQueue } from '@/components/transfers/summary'
 import { useLocalUploadQueue } from '@/store/local-upload-queue-store'
 import { useTransferUiStore } from '@/store/transfer-ui-store'
 import { logger } from '@/lib/logger'
+import { usePreferences } from '@/services/preferences'
 
 const APP_NAME = 'GDrive-Upload'
 
@@ -26,6 +27,10 @@ export function useTrayStatus() {
   const metrics = useTransferUiStore(s => s.metricsById)
   const pausedById = useTransferUiStore(s => s.pausedById)
   const lastSentRef = useRef<string | null>(null)
+  // The backend drops updates while the icon is hidden, so turning it back on
+  // has to send the current status again rather than wait for a change.
+  const { data: preferences } = usePreferences()
+  const trayShown = preferences?.showTrayIcon ?? true
 
   const status = useMemo((): TrayStatus => {
     if (items.length === 0) return { title: null, tooltip: APP_NAME }
@@ -63,6 +68,10 @@ export function useTrayStatus() {
   }, [items, metrics, pausedById])
 
   useEffect(() => {
+    if (!trayShown) {
+      lastSentRef.current = null
+      return
+    }
     const key = `${status.title ?? ''}|${status.tooltip}`
     if (lastSentRef.current === key) return
     lastSentRef.current = key
@@ -72,5 +81,5 @@ export function useTrayStatus() {
     }).catch(error => {
       logger.debug('Tray status not available', { error: String(error) })
     })
-  }, [status])
+  }, [status, trayShown])
 }

@@ -27,6 +27,8 @@ function Harness() {
       onStartSelected={() => undefined}
       onPauseSelected={() => undefined}
       onRemoveSelected={() => undefined}
+      onRestartSelected={() => undefined}
+      onResetLimits={() => undefined}
       isUploading
     />
   )

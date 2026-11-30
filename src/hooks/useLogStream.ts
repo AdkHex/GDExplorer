@@ -73,8 +73,13 @@ export function useLogStream(enabled: boolean) {
         // The buffer dropped lines we never fetched (a long batch outran the
         // panel). Restart from what is still there instead of leaving a
         // silent hole in the middle of the list.
+        // The backend also returns only the newest `limit` lines after the
+        // cursor, so a first line further on than the next one is a gap too.
+        const firstSeq = snapshot.entries[0]?.seq ?? 0
         const missedEntries =
-          cursorRef.current > 0 && snapshot.oldestSeq > cursorRef.current + 1
+          cursorRef.current > 0 &&
+          (snapshot.oldestSeq > cursorRef.current + 1 ||
+            firstSeq > cursorRef.current + 1)
 
         if (snapshot.entries.length === 0 && !missedEntries) return
 

@@ -58,58 +58,27 @@ pub async fn install_rclone(app: AppHandle) -> Result<String, String> {
         .map_err(|e| format!("Failed to create rclone directory: {e}"))?;
 
     log::info!("Downloading rclone from {url}");
-    let zip_path = install_dir.join("rclone.zip");
-    let bytes = reqwest::get(url)
+    // A stalled download used to leave the button spinning for good, and an
+    // error page was saved as the zip and reported as "Invalid zip archive".
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(10 * 60))
+        .build()
+        .map_err(|e| format!("Failed to download rclone: {e}"))?;
+    let bytes = client
+        .get(url)
+        .send()
         .await
+        .and_then(|response| response.error_for_status())
         .map_err(|e| format!("Failed to download rclone: {e}"))?
         .bytes()
         .await
         .map_err(|e| format!("Failed to read rclone download: {e}"))?;
 
-    let mut zip_file =
-        File::create(&zip_path).map_err(|e| format!("Failed to create rclone zip file: {e}"))?;
-    zip_file
-        .write_all(&bytes)
-        .map_err(|e| format!("Failed to write rclone zip file: {e}"))?;
-
-    let file = File::open(&zip_path).map_err(|e| format!("Failed to open zip: {e}"))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
-
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read zip entry: {e}"))?;
-        let Some(name) = entry.enclosed_name() else {
-            continue;
-        };
-        let outpath = install_dir.join(name);
-        if entry.is_dir() {
-            std::fs::create_dir_all(&outpath)
-                .map_err(|e| format!("Failed to create directory: {e}"))?;
-        } else {
-            if let Some(parent) = outpath.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create directory: {e}"))?;
-            }
-            let mut outfile =
-                File::create(&outpath).map_err(|e| format!("Failed to write file: {e}"))?;
-            let mut buffer = Vec::new();
-            entry
-                .read_to_end(&mut buffer)
-                .map_err(|e| format!("Failed to read zip entry: {e}"))?;
-            outfile
-                .write_all(&buffer)
-                .map_err(|e| format!("Failed to write zip entry: {e}"))?;
-        }
-    }
-
-    // The zip is only a staging file; leaving ~20 MB behind on every install
-    // adds up.
-    let _ = std::fs::remove_file(&zip_path);
-
-    let rclone_binary = find_rclone_binary(&install_dir)
-        .ok_or_else(|| format!("Failed to locate {RCLONE_BINARY} after extraction."))?;
+    // Unzipping is plain file IO, kept off the async runtime.
+    let rclone_binary = tokio::task::spawn_blocking(move || extract_rclone(&install_dir, &bytes))
+        .await
+        .map_err(|e| format!("Failed to install rclone: {e}"))??;
 
     // Zip archives from rclone do carry a unix mode, but the extraction above
     // writes plain files - without this the binary cannot be executed.
@@ -228,6 +197,23 @@ pub async fn configure_rclone_remote(
         .to_string_lossy()
         .to_string();
 
+    // `config create` replaces a remote of the same name without a word, so a
+    // personal OAuth remote called "gdrive" lost its token. Every upload
+    // passes `--drive-service-account-file` itself, so an existing Drive
+    // remote already works as it is and is left untouched.
+    match existing_remote_type(&rclone_path, &remote_name).await? {
+        Some(kind) if kind == "drive" => {
+            log::info!("rclone remote {remote_name} already exists; leaving it as it is");
+            return Ok(());
+        }
+        Some(kind) => {
+            return Err(format!(
+                "Your rclone config already has a remote called \"{remote_name}\" of type \"{kind}\". Choose another remote name in Preferences, for example \"gdexplorer\"."
+            ))
+        }
+        None => {}
+    }
+
     let create_args = vec![
         "config".to_string(),
         "create".to_string(),
@@ -269,6 +255,30 @@ pub async fn configure_rclone_remote(
     })
 }
 
+/// The type of the remote called `name` in the user's rclone config, if any.
+async fn existing_remote_type(rclone_path: &str, name: &str) -> Result<Option<String>, String> {
+    let args = vec!["config".to_string(), "dump".to_string()];
+    let output = run_config_command(rclone_path, &args).await?;
+    if !output.status.success() {
+        // No config file yet reads as "no remotes".
+        return Ok(None);
+    }
+    Ok(remote_type_in_dump(&output.stdout, name))
+}
+
+/// The `type` of `name` in the JSON `rclone config dump` prints.
+fn remote_type_in_dump(dump: &[u8], name: &str) -> Option<String> {
+    let remotes: serde_json::Value = serde_json::from_slice(dump).ok()?;
+    let remote = remotes.get(name)?;
+    Some(
+        remote
+            .get("type")
+            .and_then(|kind| kind.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
+
 async fn run_config_command(
     rclone_path: &str,
     args: &[String],
@@ -301,6 +311,85 @@ fn pick_service_account_file(folder: &str) -> Result<PathBuf, String> {
     Err("No service account JSON files found in the selected folder.".to_string())
 }
 
+/// Unzips the rclone download into `install_dir` and returns the binary it
+/// contained.
+///
+/// Every release unzips into its own `rclone-vX.Y.Z-...` folder, and the
+/// binary used to be found by walking the whole install folder, which on
+/// Windows lists names alphabetically - so after an upgrade it kept returning
+/// the old version. The binary is now taken from this archive's own entries,
+/// and older release folders are removed where nothing holds them open.
+fn extract_rclone(install_dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let zip_path = install_dir.join("rclone.zip");
+    let mut zip_file =
+        File::create(&zip_path).map_err(|e| format!("Failed to create rclone zip file: {e}"))?;
+    zip_file
+        .write_all(bytes)
+        .map_err(|e| format!("Failed to write rclone zip file: {e}"))?;
+
+    let file = File::open(&zip_path).map_err(|e| format!("Failed to open zip: {e}"))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {e}"))?;
+
+    let mut extracted_binary = None;
+    let mut release_dirs = std::collections::HashSet::new();
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read zip entry: {e}"))?;
+        let Some(name) = entry.enclosed_name() else {
+            continue;
+        };
+        if let Some(std::path::Component::Normal(top)) = name.components().next() {
+            release_dirs.insert(top.to_os_string());
+        }
+        let outpath = install_dir.join(name);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&outpath)
+                .map_err(|e| format!("Failed to create directory: {e}"))?;
+        } else {
+            if let Some(parent) = outpath.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create directory: {e}"))?;
+            }
+            let mut outfile =
+                File::create(&outpath).map_err(|e| format!("Failed to write file: {e}"))?;
+            let mut buffer = Vec::new();
+            entry
+                .read_to_end(&mut buffer)
+                .map_err(|e| format!("Failed to read zip entry: {e}"))?;
+            outfile
+                .write_all(&buffer)
+                .map_err(|e| format!("Failed to write zip entry: {e}"))?;
+            if outpath
+                .file_name()
+                .is_some_and(|file| file.eq_ignore_ascii_case(RCLONE_BINARY))
+            {
+                extracted_binary = Some(outpath);
+            }
+        }
+    }
+
+    // The zip is only a staging file; leaving ~20 MB behind on every install
+    // adds up.
+    let _ = std::fs::remove_file(&zip_path);
+
+    // Older releases: best effort, since a running rclone holds its folder.
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_release = name.to_string_lossy().starts_with("rclone-v");
+            if is_release && !release_dirs.contains(&name) && entry.path().is_dir() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    extracted_binary
+        .or_else(|| find_rclone_binary(install_dir))
+        .ok_or_else(|| format!("Failed to locate {RCLONE_BINARY} after extraction."))
+}
+
 fn find_rclone_binary(root: &Path) -> Option<PathBuf> {
     for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
         if !entry.file_type().is_file() {
@@ -311,4 +400,21 @@ fn find_rclone_binary(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_remotes_type_from_the_config_dump() {
+        let dump = br#"{"gdrive":{"type":"drive","token":"{}"},"photos":{"type":"s3"}}"#;
+        assert_eq!(
+            remote_type_in_dump(dump, "gdrive").as_deref(),
+            Some("drive")
+        );
+        assert_eq!(remote_type_in_dump(dump, "photos").as_deref(), Some("s3"));
+        assert_eq!(remote_type_in_dump(dump, "missing"), None);
+        assert_eq!(remote_type_in_dump(b"{}", "gdrive"), None);
+    }
 }

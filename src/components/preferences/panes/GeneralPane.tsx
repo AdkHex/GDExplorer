@@ -77,39 +77,33 @@ const AdvancedSection: React.FC<{ children: React.ReactNode }> = ({
 }
 
 export const GeneralPane: React.FC = () => {
-  const { data: preferences } = usePreferences()
+  const { data: preferences, isError, error, refetch } = usePreferences()
   const savePreferences = useSavePreferences()
 
-  const prefsKey = useMemo(() => {
-    if (!preferences) return 'loading'
-    return JSON.stringify({
-      serviceAccountFolderPath: preferences.serviceAccountFolderPath ?? '',
-      maxConcurrentUploads: preferences.maxConcurrentUploads ?? 3,
-      uploadChunkSizeMib: preferences.uploadChunkSizeMib ?? 128,
-      rclonePath: preferences.rclonePath ?? 'rclone',
-      rcloneRemoteName: preferences.rcloneRemoteName ?? 'gdrive',
-      rcloneTransfers: preferences.rcloneTransfers ?? 4,
-      rcloneCheckers: preferences.rcloneCheckers ?? 8,
-      rcloneRetries: preferences.rcloneRetries ?? 3,
-      rcloneBandwidthLimit: preferences.rcloneBandwidthLimit ?? '',
-      rcloneExcludePatterns: preferences.rcloneExcludePatterns ?? [],
-      rcloneExtraArgs: preferences.rcloneExtraArgs ?? [],
-      destinationPresets: preferences.destinationPresets ?? [],
-      notifyOnCompletion: preferences.notifyOnCompletion ?? true,
-      notificationSound: preferences.notificationSound ?? true,
-      speedUnit: preferences.speedUnit ?? 'bytes',
-      showTrayIcon: preferences.showTrayIcon ?? true,
-      closeToTray: preferences.closeToTray ?? false,
-    })
-  }, [preferences])
+  if (isError && !preferences) {
+    return (
+      <div className="space-y-2 text-sm">
+        <p className="text-destructive">
+          Could not read your preferences: {String(error)}
+        </p>
+        <Button type="button" variant="outline" onClick={() => void refetch()}>
+          Try again
+        </Button>
+      </div>
+    )
+  }
 
   if (!preferences) {
     return <div className="text-sm text-muted-foreground">Loading…</div>
   }
 
+  // Mounted once per opening. It used to be keyed on the whole preferences
+  // object, and every save rewrites that, so each save remounted the form:
+  // the Advanced section snapped shut, focus was lost, and a click on
+  // "Configure remote" right after editing a field landed on a button that
+  // no longer existed.
   return (
     <GeneralPaneForm
-      key={prefsKey}
       preferences={preferences}
       savePreferences={savePreferences}
     />
@@ -136,6 +130,12 @@ const GeneralPaneForm: React.FC<{
   )
   const [lastSavedChunkSize, setLastSavedChunkSize] = useState(
     () => preferences.uploadChunkSizeMib ?? 128
+  )
+  const [slowUploadInput, setSlowUploadInput] = useState<string>(() =>
+    String(preferences.restartSlowUploadsBelowMbps ?? 25)
+  )
+  const [lastSavedSlowUpload, setLastSavedSlowUpload] = useState(
+    () => preferences.restartSlowUploadsBelowMbps ?? 25
   )
   const [rclonePathInput, setRclonePathInput] = useState<string>(
     () => preferences.rclonePath ?? 'rclone'
@@ -253,16 +253,36 @@ const GeneralPaneForm: React.FC<{
       })
   }
 
+  // rclone refuses any chunk size that is not a power of two ("chunk size:
+  // 100Mi isn't a power of two"), which failed every upload.
   const chunkSizeError = useMemo(() => {
+    const message = 'Use a power of two: 8, 16, 32, 64, 128, 256, 512 or 1024.'
     const trimmed = chunkSizeInput.trim()
-    if (!trimmed) return 'Please enter a number between 1 and 1024.'
-    if (!/^\d+$/.test(trimmed)) return 'Must be an integer between 1 and 1024.'
+    if (!/^\d+$/.test(trimmed)) return message
     const parsed = Number.parseInt(trimmed, 10)
-    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 1024) {
-      return 'Must be an integer between 1 and 1024.'
+    if (parsed < 1 || parsed > 1024 || (parsed & (parsed - 1)) !== 0) {
+      return message
     }
     return null
   }, [chunkSizeInput])
+
+  const slowUploadError = useMemo(() => {
+    const trimmed = slowUploadInput.trim()
+    if (!/^\d+$/.test(trimmed)) return 'Enter a whole number of Mbps (0 = off).'
+    const parsed = Number.parseInt(trimmed, 10)
+    if (parsed > 10_000) return 'Must be between 0 and 10000 Mbps.'
+    return null
+  }, [slowUploadInput])
+
+  const handleSaveSlowUpload = () => {
+    if (slowUploadError) return
+    const value = Number.parseInt(slowUploadInput.trim(), 10)
+    if (value === lastSavedSlowUpload) return
+    savePreferences
+      .mutateAsync({ restartSlowUploadsBelowMbps: value })
+      .then(() => setLastSavedSlowUpload(value))
+      .catch(() => setSlowUploadInput(String(lastSavedSlowUpload)))
+  }
 
   const handleSaveChunkSize = () => {
     if (chunkSizeError) return
@@ -298,16 +318,22 @@ const GeneralPaneForm: React.FC<{
   }
 
   const rcloneRemoteError = useMemo(() => {
-    const trimmed = rcloneRemoteInput.trim()
+    const trimmed = normalizeRemoteName(rcloneRemoteInput)
     if (!trimmed) return 'Please enter a remote name.'
     if (trimmed.length > 64)
       return 'Remote name is too long (max 64 characters).'
+    if (!/^[\p{L}\p{N}_.+@ -]+$/u.test(trimmed) || trimmed.startsWith('-')) {
+      return 'Use letters, digits, spaces and _ . + @ - only.'
+    }
     return null
   }, [rcloneRemoteInput])
 
   const handleSaveRcloneRemote = () => {
     if (rcloneRemoteError) return
-    const value = rcloneRemoteInput.trim()
+    // "gdrive:" is how rclone's docs write a remote, but the app adds the
+    // colon itself, and "gdrive::" broke every listing and upload.
+    const value = normalizeRemoteName(rcloneRemoteInput)
+    setRcloneRemoteInput(value)
     savePreferences
       .mutateAsync({ rcloneRemoteName: value })
       .then(() => {
@@ -507,7 +533,7 @@ const GeneralPaneForm: React.FC<{
     try {
       await invoke('configure_rclone_remote', {
         rclonePath: rclonePathInput.trim(),
-        remoteName: rcloneRemoteInput.trim(),
+        remoteName: normalizeRemoteName(rcloneRemoteInput),
         serviceAccountFolder: serviceAccountFolder,
       })
       toast.success('Rclone remote configured')
@@ -957,7 +983,7 @@ const GeneralPaneForm: React.FC<{
       <AdvancedSection>
         <SettingsField
           label="Upload chunk size (MiB)"
-          description="Size of each chunk sent during resumable uploads. Larger values can improve throughput on fast networks but increase memory usage."
+          description="Size of each chunk sent during resumable uploads; must be a power of two (8, 16, 32, 64, 128, 256, 512 or 1024). Larger values can improve throughput on fast networks but increase memory usage."
         >
           <div className="space-y-2">
             <Input
@@ -970,6 +996,26 @@ const GeneralPaneForm: React.FC<{
             />
             {chunkSizeError ? (
               <p className="text-sm text-destructive">{chunkSizeError}</p>
+            ) : null}
+          </div>
+        </SettingsField>
+
+        <SettingsField
+          label="Restart uploads slower than (Mbps)"
+          description="An upload that crawls far below what this machine has done before is restarted on a fresh connection or another service account. Anything at or above this speed is never restarted. 0 turns automatic restarts off."
+        >
+          <div className="space-y-2">
+            <Input
+              inputMode="numeric"
+              type="number"
+              min={0}
+              value={slowUploadInput}
+              onChange={e => setSlowUploadInput(e.target.value)}
+              onBlur={handleSaveSlowUpload}
+              aria-invalid={Boolean(slowUploadError)}
+            />
+            {slowUploadError ? (
+              <p className="text-sm text-destructive">{slowUploadError}</p>
             ) : null}
           </div>
         </SettingsField>
@@ -1033,6 +1079,11 @@ const GeneralPaneForm: React.FC<{
       </AdvancedSection>
     </div>
   )
+}
+
+/** A remote name as rclone wants it: no surrounding spaces, no colon. */
+function normalizeRemoteName(value: string): string {
+  return value.trim().replace(/:+$/, '').trim()
 }
 
 function generateId(): string {

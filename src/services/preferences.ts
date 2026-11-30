@@ -19,9 +19,13 @@ async function fetchPreferences(): Promise<AppPreferences> {
     logger.info('Preferences loaded successfully', { preferences })
     return { ...defaultPreferences, ...preferences }
   } catch (error) {
-    // Return defaults if preferences file doesn't exist yet
-    logger.warn('Failed to load preferences, using defaults', { error })
-    return defaultPreferences
+    // A missing file already comes back as defaults from the backend, so an
+    // error here means the file exists but could not be read. Answering with
+    // defaults let the next save write them over every real setting - the
+    // service account folder, presets and tuning - so the load fails instead,
+    // and saves wait until a load succeeds.
+    logger.error('Failed to load preferences', { error: String(error) })
+    throw error instanceof Error ? error : new Error(String(error))
   }
 }
 
@@ -88,8 +92,9 @@ export function useSavePreferences() {
       toast.success('Preferences saved')
     },
     onError: (error, preferencesUpdate) => {
-      const message =
-        error instanceof Error ? error.message : 'Unknown error occurred'
+      // Tauri rejects with the command's error string, not an Error, so
+      // every validation message used to read "Unknown error occurred".
+      const message = error instanceof Error ? error.message : String(error)
       logger.error('Failed to save preferences', { error, preferencesUpdate })
       toast.error('Failed to save preferences', { description: message })
     },

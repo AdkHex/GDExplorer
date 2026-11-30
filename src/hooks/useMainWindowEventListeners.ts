@@ -40,6 +40,9 @@ export function useMainWindowEventListeners() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isTextInputTarget(e.target)) return
+      // The menu commands already refuse while locked; the shortcuts opened
+      // Preferences and the log over the lock screen.
+      if (isServiceLocked()) return
 
       // Check for keyboard shortcuts
       if (e.metaKey || e.ctrlKey) {

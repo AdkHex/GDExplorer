@@ -3,7 +3,11 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { listen } from '@tauri-apps/api/event'
-import { useLocalUploadQueue } from '@/store/local-upload-queue-store'
+import {
+  toFailureReason,
+  useLocalUploadQueue,
+  type UploadItemSnapshot,
+} from '@/store/local-upload-queue-store'
 import { useUploadDestinationStore } from '@/store/upload-destination-store'
 import { useTransferUiStore } from '@/store/transfer-ui-store'
 import { useUploadHistory } from '@/store/upload-history-store'
@@ -47,6 +51,7 @@ export function BrowseLocalFiles() {
     resetItemsUploadState,
     resetStaleUploadState,
     recordUploadDestination,
+    applySnapshot,
     remove: removeItem,
   } = useLocalUploadQueue()
   const recordFileProgress = useTransferUiStore(s => s.recordFileProgress)
@@ -62,7 +67,19 @@ export function BrowseLocalFiles() {
   const notificationSoundRef = useRef(true)
   const [isBrowsing, setIsBrowsing] = useState(false)
   const [isDropActive, setIsDropActive] = useState(false)
-  const [isUploading, setIsUploading] = useState(false)
+  // Set only while Start is checking destinations and handing items over.
+  const [isStarting, setIsStarting] = useState(false)
+  // Derived from the rows rather than kept as a flag: the flag was cleared
+  // when a second Start failed its checks, which disabled Pause for the
+  // uploads still running from the first, and a reload reset it outright.
+  const isUploading =
+    isStarting ||
+    items.some(
+      item =>
+        item.status === 'preparing' ||
+        item.status === 'uploading' ||
+        item.status === 'paused'
+    )
 
   // Files and folders are picked separately. Previously one "Browse" click
   // opened a file dialog and then unconditionally a folder dialog, so choosing
@@ -102,17 +119,30 @@ export function BrowseLocalFiles() {
         itemId: string
         path: string
         kind: string
-        status: 'queued' | 'preparing' | 'uploading' | 'done' | 'failed'
+        status:
+          | 'queued'
+          | 'preparing'
+          | 'uploading'
+          | 'paused'
+          | 'done'
+          | 'failed'
         message?: string | null
         saEmail?: string | null
+        reason?: string | null
       }>('upload:item_status', event => {
-        const { itemId, status, message, saEmail } = event.payload
+        const { itemId, status, message, saEmail, reason } = event.payload
         // Read the row before the status write so a finished item still has its
         // pre-completion fields (destination, size) to copy into history.
         const finished = useLocalUploadQueue
           .getState()
           .items.find(item => item.id === itemId)
-        setItemStatus(itemId, status, message ?? null, saEmail ?? null)
+        setItemStatus(
+          itemId,
+          status,
+          message ?? null,
+          saEmail ?? null,
+          toFailureReason(reason)
+        )
 
         if (status === 'done' && finished) {
           useUploadHistory.getState().record({
@@ -183,26 +213,34 @@ export function BrowseLocalFiles() {
           succeeded: number
           failed: number
           canceled: number
+          limited?: number
         }
       }>('upload:completed', event => {
-        setIsUploading(false)
         resetStaleUploadState()
 
         const { total, succeeded, failed, canceled } = event.payload.summary
+        const limited = event.payload.summary.limited ?? 0
         const parts = [`${succeeded}/${total} succeeded`]
         if (failed > 0) parts.push(`${failed} failed`)
+        if (limited > 0) parts.push(`${limited} stopped at the daily limit`)
         if (canceled > 0) parts.push(`${canceled} canceled`)
         const description = parts.join(', ')
 
         const title =
           failed > 0
             ? 'Upload Finished With Errors'
-            : canceled > 0
-              ? 'Upload Canceled'
-              : 'Upload Complete'
+            : limited > 0
+              ? 'Daily Upload Limit Reached'
+              : canceled > 0
+                ? 'Upload Canceled'
+                : 'Upload Complete'
 
         if (failed > 0) {
           toast.error('Upload finished with errors', { description })
+        } else if (limited > 0) {
+          toast.warning('Every service account hit the daily upload limit', {
+            description: `${description}. Use Retry once a limit resets or after adding accounts.`,
+          })
         } else if (canceled > 0) {
           toast.message('Upload canceled', { description })
         } else {
@@ -233,11 +271,19 @@ export function BrowseLocalFiles() {
       })
     }
 
-    setup().catch(error => {
-      logger.debug('Upload event listeners not available', {
-        error: String(error),
+    setup()
+      .then(async () => {
+        // Listening first, then asking, so nothing that happens in between
+        // is missed. After a reload this brings every row up to date with
+        // the uploads that kept running while the window reloaded.
+        const snapshot = await invoke<UploadItemSnapshot[]>('upload_snapshot')
+        applySnapshot(snapshot)
       })
-    })
+      .catch(error => {
+        logger.debug('Upload event listeners not available', {
+          error: String(error),
+        })
+      })
 
     return () => {
       if (unlistenStatus) unlistenStatus()
@@ -247,6 +293,7 @@ export function BrowseLocalFiles() {
       if (unlistenCompleted) unlistenCompleted()
     }
   }, [
+    applySnapshot,
     recordFileList,
     recordFileProgress,
     recordItemSpeed,
@@ -351,9 +398,10 @@ export function BrowseLocalFiles() {
     // let a mixed selection do both.
     if (toResume.length > 0) {
       try {
+        // The command takes one `args` object; flat keys were rejected with
+        // "missing required key args", so Resume never reached the backend.
         await invoke('pause_items', {
-          itemIds: toResume.map(i => i.id),
-          paused: false,
+          args: { itemIds: toResume.map(i => i.id), paused: false },
         })
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -398,7 +446,28 @@ export function BrowseLocalFiles() {
       return
     }
 
-    setIsUploading(true)
+    setIsStarting(true)
+    try {
+      await startItems(resolved, globalDestination)
+    } finally {
+      setIsStarting(false)
+    }
+  }
+
+  const startItems = async (
+    resolved: { item: (typeof items)[number]; destination: string | null }[],
+    globalDestination: string | null
+  ) => {
+    // A retry after the daily limit has to be allowed to use the accounts
+    // that hit it: only the user knows the limit has lifted, or that accounts
+    // were added.
+    if (resolved.some(({ item }) => item.failureReason === 'limit')) {
+      try {
+        await invoke<number>('reset_account_limits')
+      } catch (error) {
+        logger.warn('reset_account_limits failed', { error: String(error) })
+      }
+    }
 
     // Check every distinct destination before touching any row state, so a bad
     // folder ID or a service account without access fails in seconds instead of
@@ -412,7 +481,6 @@ export function BrowseLocalFiles() {
           args: { destinationFolderId: destination },
         })
       } catch (error) {
-        setIsUploading(false)
         const message = error instanceof Error ? error.message : String(error)
         toast.error('Cannot reach the destination folder', {
           description:
@@ -424,8 +492,9 @@ export function BrowseLocalFiles() {
       }
     }
 
-    clearFileProgress(startable.map(i => i.id))
-    resetItemsUploadState(startable.map(i => i.id))
+    const ids = resolved.map(({ item }) => item.id)
+    clearFileProgress(ids)
+    resetItemsUploadState(ids)
     for (const { item, destination } of resolved) {
       setItemStatus(item.id, 'preparing', null, null)
       // Remember where this run is sending the item, so its Drive links can
@@ -448,9 +517,47 @@ export function BrowseLocalFiles() {
         },
       })
     } catch (error) {
-      setIsUploading(false)
       const message = error instanceof Error ? error.message : String(error)
       toast.error('Failed to start upload', { description: message })
+      // Nothing was handed over, so nothing is preparing.
+      resetItemsUploadState(ids)
+    }
+  }
+
+  /**
+   * Stops these uploads and starts them again at once on another service
+   * account. Files already in Drive are skipped, so only the files in flight
+   * are sent again.
+   */
+  const handleRestartSelected = async (selectedIds: string[]) => {
+    const running = items
+      .filter(i => selectedIds.includes(i.id) && i.status === 'uploading')
+      .map(i => i.id)
+    if (running.length === 0) return
+    try {
+      await invoke('restart_items', { args: { itemIds: running } })
+      toast.message(
+        running.length === 1
+          ? 'Restarting on another account'
+          : `Restarting ${running.length} uploads on other accounts`
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      toast.error('Could not restart', { description: message })
+    }
+  }
+
+  const handleResetLimits = async () => {
+    try {
+      const cleared = await invoke<number>('reset_account_limits')
+      toast.success(
+        cleared > 0
+          ? `${cleared} account${cleared === 1 ? '' : 's'} can upload again`
+          : 'No account is marked as limited'
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      toast.error('Could not reset the limits', { description: message })
     }
   }
 
@@ -472,6 +579,10 @@ export function BrowseLocalFiles() {
     for (const item of selected) {
       removeItem(item.path)
     }
+    // Otherwise a reload would bring back a row the user removed.
+    invoke('forget_upload_items', {
+      args: { itemIds: selected.map(i => i.id) },
+    }).catch(() => undefined)
   }
 
   const handlePauseSelected = async (selectedIds: string[]) => {
@@ -491,7 +602,7 @@ export function BrowseLocalFiles() {
     // Painting rows yellow optimistically is what made a pause that never
     // happened look like one that did.
     try {
-      await invoke('pause_items', { itemIds: toPause, paused: true })
+      await invoke('pause_items', { args: { itemIds: toPause, paused: true } })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       logger.warn('pause_items failed', { error: message })
@@ -508,6 +619,8 @@ export function BrowseLocalFiles() {
           onStartSelected={handleStartSelected}
           onPauseSelected={handlePauseSelected}
           onRemoveSelected={handleRemoveSelected}
+          onRestartSelected={handleRestartSelected}
+          onResetLimits={handleResetLimits}
           isUploading={isUploading}
         />
       </div>

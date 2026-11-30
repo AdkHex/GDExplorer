@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -12,9 +12,18 @@ pub struct UploadControlHandle {
     /// (`remote_status`). Held work waits like a paused item and carries on by
     /// itself when the lock lifts.
     pub service_rx: watch::Receiver<bool>,
+    /// Item id -> how many times the user has asked for it to be restarted on
+    /// another service account. A running process notes the count it started
+    /// at and stops once it moves on.
+    pub restart_rx: watch::Receiver<HashMap<String, u64>>,
 }
 
 impl UploadControlHandle {
+    /// How many restarts have been requested for `item_id` so far.
+    pub fn restart_generation(&self, item_id: &str) -> u64 {
+        self.restart_rx.borrow().get(item_id).copied().unwrap_or(0)
+    }
+
     pub fn is_canceled(&self) -> bool {
         self.cancel.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -61,6 +70,8 @@ pub struct JobTallies {
     pub succeeded: AtomicUsize,
     pub failed: AtomicUsize,
     pub canceled: AtomicUsize,
+    /// Items stopped because every service account hit the daily upload limit.
+    pub limited: AtomicUsize,
 }
 
 impl JobTallies {
@@ -111,6 +122,7 @@ impl JobTallies {
         self.succeeded.store(0, Ordering::Relaxed);
         self.failed.store(0, Ordering::Relaxed);
         self.canceled.store(0, Ordering::Relaxed);
+        self.limited.store(0, Ordering::Relaxed);
     }
 }
 
@@ -219,11 +231,13 @@ mod tests {
         let (pause, pause_rx) = watch::channel(false);
         let (items, paused_items_rx) = watch::channel(HashSet::new());
         let (service, service_rx) = watch::channel(service_locked);
+        let (_restart, restart_rx) = watch::channel(HashMap::new());
         let handle = UploadControlHandle {
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pause_rx,
             paused_items_rx,
             service_rx,
+            restart_rx,
         };
         (
             handle,
