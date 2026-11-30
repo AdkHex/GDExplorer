@@ -11,7 +11,12 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
-import { formatBytes, formatEta } from './format'
+import { formatEta } from './format'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 
 /** One account as `account_usage` reports it. */
 interface AccountUsage {
@@ -22,11 +27,27 @@ interface AccountUsage {
   limitBytes: number
   /** Unix seconds until which the account is set aside at the limit. */
   limitedUntil: number | null
+  /** Refusals since its last good upload: 1 is a short pause, 2+ the day. */
+  strikes: number
+  /** What Google said when it last refused the account. */
+  reason: string | null
   /** Unix seconds at which its oldest counted upload leaves the day. */
   easesAt: number | null
 }
 
 const REFRESH_MS = 5000
+
+/**
+ * Sizes in decimal units, the way Google states the limit: 750 GB read as
+ * "698 GiB" in binary ones.
+ */
+function formatGigabytes(bytes: number): string {
+  if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(2)} TB`
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(bytes >= 1e11 ? 0 : 1)} GB`
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`
+  if (bytes > 0) return `${(bytes / 1e3).toFixed(0)} KB`
+  return '0 GB'
+}
 
 function secondsUntil(unixSeconds: number): number {
   return Math.max(0, Math.round(unixSeconds - Date.now() / 1000))
@@ -77,6 +98,7 @@ export function AccountsDialog({
 
   const list = accounts ?? []
   const limited = list.filter(account => account.limitedUntil !== null)
+  const confirmed = limited.filter(account => account.strikes >= 2)
   const left = list
     .filter(account => account.limitedUntil === null)
     .reduce(
@@ -108,10 +130,13 @@ export function AccountsDialog({
           <>
             <p className="text-sm">
               {list.length} account{list.length === 1 ? '' : 's'} ·{' '}
-              <span className="font-medium">{formatBytes(left)}</span> left
+              <span className="font-medium">{formatGigabytes(left)}</span> left
               today
-              {limited.length > 0
-                ? ` · ${limited.length} at the daily limit`
+              {confirmed.length > 0
+                ? ` · ${confirmed.length} at the daily limit`
+                : ''}
+              {limited.length > confirmed.length
+                ? ` · ${limited.length - confirmed.length} paused briefly`
                 : ''}
             </p>
             <div className="max-h-[360px] overflow-auto rounded-md border">
@@ -151,24 +176,11 @@ export function AccountsDialog({
                         />
                       </div>
                       <div className="tabular-nums text-muted-foreground">
-                        {formatBytes(account.usedBytes)} of{' '}
-                        {formatBytes(account.limitBytes)}
+                        {formatGigabytes(account.usedBytes)} of{' '}
+                        {formatGigabytes(account.limitBytes)}
                       </div>
                     </div>
-                    <div
-                      className={cn(
-                        'tabular-nums',
-                        isLimited
-                          ? 'text-status-danger'
-                          : 'text-muted-foreground'
-                      )}
-                    >
-                      {isLimited && account.limitedUntil
-                        ? `At the limit · free in ${formatEta(secondsUntil(account.limitedUntil))}`
-                        : account.usedBytes > 0 && account.easesAt
-                          ? `Available · frees up from ${formatEta(secondsUntil(account.easesAt))}`
-                          : 'Available'}
-                    </div>
+                    <AccountStatus account={account} />
                   </div>
                 )
               })}
@@ -200,5 +212,47 @@ export function AccountsDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+/**
+ * Where an account stands. One refusal is a short pause - Google sends the
+ * daily-limit message for passing rate limiting too - and only a second one
+ * is the confirmed daily limit. What Google said is in the tooltip.
+ */
+function AccountStatus({ account }: { account: AccountUsage }) {
+  const until = account.limitedUntil
+  const text =
+    until === null
+      ? account.usedBytes > 0 && account.easesAt
+        ? `Available · frees up from ${formatEta(secondsUntil(account.easesAt))}`
+        : 'Available'
+      : account.strikes >= 2
+        ? `At the daily limit · free in ${formatEta(secondsUntil(until))}`
+        : `Paused · tried again in ${formatEta(secondsUntil(until))}`
+  const content = (
+    <div
+      className={cn(
+        'tabular-nums',
+        until === null
+          ? 'text-muted-foreground'
+          : account.strikes >= 2
+            ? 'text-status-danger'
+            : 'text-status-warning'
+      )}
+    >
+      {text}
+    </div>
+  )
+  if (until === null || !account.reason) return content
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{content}</TooltipTrigger>
+      <TooltipContent side="left">
+        <div className="max-w-[360px] break-words text-xs">
+          {account.reason}
+        </div>
+      </TooltipContent>
+    </Tooltip>
   )
 }

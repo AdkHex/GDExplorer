@@ -560,7 +560,11 @@ async fn run_direct(
                     progress.restarting().await;
                 }
             },
-            Err(err) if err == PAUSE_RESTART || err == LIMIT_HIT || err == SWITCH => {
+            Err(err) if err == LIMIT_HIT => {
+                pause_for_burst(job, item).await?;
+                progress.restarting().await;
+            }
+            Err(err) if err == PAUSE_RESTART || err == SWITCH => {
                 progress.restarting().await;
             }
             Err(err) if err == RESTART => {
@@ -800,16 +804,71 @@ fn interpret_check(output: &std::process::Output) -> Check {
     Check::Matched
 }
 
-/// Holds an item while every account is at its daily limit, saying when it
-/// will carry on, until one frees up - or the user clears the limits, or
-/// cancels.
+/// Several accounts refused within this long is a burst of rate limiting
+/// across the Cloud project, not each one's daily limit.
+const BURST_WINDOW: Duration = Duration::from_secs(2 * 60);
+const BURST_HITS: usize = 3;
+
+/// How long uploads hold off once a burst is seen, so it passes instead of
+/// setting aside account after account.
+const BURST_PAUSE: Duration = Duration::from_secs(2 * 60);
+
+/// With every account set aside, one is tried again this often: a mark can be
+/// wrong, and Google's day does not always end when the mark does.
+const PROBE_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// After an account was refused with the daily-limit error: when several were
+/// refused at once, holds the upload for `BURST_PAUSE` before the next account.
+async fn pause_for_burst(job: &Job, item: &QueueItemInput) -> Result<(), String> {
+    if account_limits::recent_hits(BURST_WINDOW) < BURST_HITS {
+        return Ok(());
+    }
+    log::warn!(
+        target: "rclone",
+        "upload.rate_limit_burst id={} pause_s={}",
+        item.id,
+        BURST_PAUSE.as_secs()
+    );
+    events::emit_status(
+        &job.app,
+        ItemStatusEvent {
+            item_id: item.id.clone(),
+            path: item.path.clone(),
+            kind: item.kind.clone(),
+            status: "preparing".to_string(),
+            message: Some(format!(
+                "Google is refusing uploads on several accounts at once - its rate limit, most likely, rather than the daily one. Trying again in {}.",
+                human_duration(BURST_PAUSE.as_secs())
+            )),
+            sa_email: None,
+            reason: Some(REASON_LIMIT_WAIT.to_string()),
+        },
+    );
+    let deadline = Instant::now() + BURST_PAUSE;
+    while Instant::now() < deadline {
+        if job.control.is_canceled() {
+            return Err(CANCELED.to_string());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = account_limits::cleared().notified() => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+/// Holds an item while every account is set aside, saying when it will carry
+/// on, until one frees up - or the user clears the limits, or cancels. Every
+/// `PROBE_EVERY` the account set aside longest is tried again anyway, so a
+/// wrong mark never stalls the queue for a day.
 async fn wait_for_allowance(job: &Job, item: &QueueItemInput) -> Result<(), String> {
     log::info!(target: "rclone", "upload.limit_wait id={}", item.id);
+    let mut next_probe = Instant::now() + PROBE_EVERY;
     loop {
         if job.control.is_canceled() {
             return Err(CANCELED.to_string());
         }
-        let soonest = {
+        let (paths, soonest) = {
             let pool = job.sa_pool.lock().await;
             if pool
                 .iter()
@@ -818,18 +877,37 @@ async fn wait_for_allowance(job: &Job, item: &QueueItemInput) -> Result<(), Stri
                 log::info!(target: "rclone", "upload.limit_wait_over id={}", item.id);
                 return Ok(());
             }
-            pool.iter()
+            let paths: Vec<PathBuf> = pool.iter().map(|account| account.path.clone()).collect();
+            let soonest = pool
+                .iter()
                 .filter_map(|account| account_limits::limited_until(&account.path))
-                .min()
+                .min();
+            (paths, soonest)
         };
+        if Instant::now() >= next_probe {
+            next_probe = Instant::now() + PROBE_EVERY;
+            if let Some(account) = account_limits::release_oldest(&paths) {
+                log::info!(
+                    target: "rclone",
+                    "upload.limit_probe id={} sa={}",
+                    item.id,
+                    account.to_string_lossy()
+                );
+                continue;
+            }
+        }
         if job.control.is_held(&item.id) {
             emit_item_status(&job.app, item, "paused", None, None);
             wait_if_paused(&job.control, &item.id).await?;
             continue;
         }
-        let left = soonest
+        let until_free = soonest
             .map(|until| until.saturating_sub(unix_now()))
             .unwrap_or(60);
+        let until_probe = next_probe
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        let left = until_free.min(until_probe);
         events::emit_status(
             &job.app,
             ItemStatusEvent {
@@ -838,7 +916,7 @@ async fn wait_for_allowance(job: &Job, item: &QueueItemInput) -> Result<(), Stri
                 kind: item.kind.clone(),
                 status: "preparing".to_string(),
                 message: Some(format!(
-                    "Every service account has reached Google's daily upload limit. This carries on by itself in {}, when the first account frees up.",
+                    "Google refused every service account with its upload limit. Trying again in {}.",
                     human_duration(left)
                 )),
                 sa_email: None,
@@ -1676,7 +1754,11 @@ async fn run_rclone_group(
             Err(err) => return Err(err),
         };
         match result {
-            Err(err) if err == PAUSE_RESTART || err == LIMIT_HIT || err == SWITCH => {
+            Err(err) if err == LIMIT_HIT => {
+                pause_for_burst(job, item).await?;
+                aggregator.restarting(part).await;
+            }
+            Err(err) if err == PAUSE_RESTART || err == SWITCH => {
                 aggregator.restarting(part).await;
             }
             Err(err) if err == RESTART => {
@@ -2193,10 +2275,12 @@ async fn run_rclone_command(
         );
         return Err(SWITCH.to_string());
     }
-    if stop_reason == StopReason::DailyLimit
-        || (!status.success() && error_lines.iter().any(|line| is_daily_limit_error(line)))
-    {
-        account_limits::mark(app, sa_path);
+    let limit_line = error_lines
+        .iter()
+        .find(|line| is_daily_limit_error(line))
+        .cloned();
+    if stop_reason == StopReason::DailyLimit || (!status.success() && limit_line.is_some()) {
+        account_limits::mark(app, sa_path, limit_line.as_deref().unwrap_or_default());
         if let Some((race, lane)) = &race {
             race.withdraw(*lane);
         }
@@ -2213,6 +2297,10 @@ async fn run_rclone_command(
             // Finishing settles the race whatever the clock says; the other
             // lanes stop before they can finish a second copy.
             race.finished(*lane);
+        }
+        // Whatever refused this account before was not its daily limit.
+        if usage_counted > 0 {
+            account_limits::note_success(app, sa_path);
         }
         // `finish_item` reports it done, once it has been checked.
         let _ = sa_email;
@@ -3263,6 +3351,11 @@ pub struct AccountUsage {
     pub limit_bytes: u64,
     /// Unix seconds until which the account is set aside, having hit the limit.
     pub limited_until: Option<u64>,
+    /// Refusals since its last good upload: one is a short pause, two the
+    /// confirmed daily limit.
+    pub strikes: u32,
+    /// What Google said when it last refused the account.
+    pub reason: Option<String>,
     /// Unix seconds at which its oldest counted upload leaves the day.
     pub eases_at: Option<u64>,
 }
@@ -3276,17 +3369,24 @@ pub fn account_usage_report(
     account_limits::load(app);
     let mut accounts: Vec<AccountUsage> = load_service_account_files(service_account_folder)?
         .into_iter()
-        .map(|account| AccountUsage {
-            file: account
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            email: account.email.clone(),
-            used_bytes: account_usage::used(&account.path),
-            limit_bytes: account_usage::DAILY_LIMIT_BYTES,
-            limited_until: account_limits::limited_until(&account.path),
-            eases_at: account_usage::eases_at(&account.path),
+        .map(|account| {
+            let mark = account_limits::mark_of(&account.path);
+            AccountUsage {
+                file: account
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                email: account.email.clone(),
+                used_bytes: account_usage::used(&account.path),
+                limit_bytes: account_usage::DAILY_LIMIT_BYTES,
+                limited_until: mark.as_ref().map(|mark| mark.until),
+                strikes: mark.as_ref().map_or(0, |mark| mark.strikes),
+                reason: mark
+                    .map(|mark| mark.reason)
+                    .filter(|reason| !reason.is_empty()),
+                eases_at: account_usage::eases_at(&account.path),
+            }
         })
         .collect();
     accounts.sort_by(|a, b| a.file.cmp(&b.file));
@@ -3461,7 +3561,6 @@ fn build_drive_copy_args(
         sa,
         "--retries".to_string(),
         prefs.retries.to_string(),
-        "--drive-stop-on-upload-limit".to_string(),
     ]);
     if item.source_is_folder != Some(false) {
         args.extend(exclude_args(prefs));
@@ -3515,10 +3614,11 @@ fn build_rclone_args(
         sa_path.to_string_lossy().to_string(),
         "--retries".to_string(),
         prefs.retries.to_string(),
-        // Google's daily upload limit is fatal straight away instead of being
-        // retried for minutes; the account is set aside and the upload goes
-        // on on the next one. See `account_limits`.
-        "--drive-stop-on-upload-limit".to_string(),
+        // No --drive-stop-on-upload-limit: it makes rclone give up on the
+        // first "User rate limit exceeded.", which Google also sends for a
+        // passing burst of rate limiting. rclone retries those with backoff;
+        // an account still refused after its retries is set aside by
+        // `account_limits`.
     ];
 
     let bandwidth_limit = prefs.bandwidth_limit.trim();
@@ -4514,7 +4614,10 @@ mod tests {
     }
 
     #[test]
-    fn uploads_stop_at_the_daily_limit_instead_of_retrying() {
+    fn rclone_retries_a_rate_limit_burst_instead_of_giving_up() {
+        // --drive-stop-on-upload-limit gave up on the first "User rate limit
+        // exceeded.", which a passing burst also sends: every account of the
+        // project was set aside within a minute.
         let args = build_rclone_args(
             &test_prefs(&[]),
             &test_item(),
@@ -4522,7 +4625,7 @@ mod tests {
             Path::new("/sa/one.json"),
             None,
         );
-        assert!(args.iter().any(|arg| arg == "--drive-stop-on-upload-limit"));
+        assert!(!args.iter().any(|arg| arg == "--drive-stop-on-upload-limit"));
     }
 
     fn check_output(code: i32, stdout: &str, stderr: &str) -> std::process::Output {
@@ -4604,7 +4707,7 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|w| w[0] == "--drive-root-folder-id" && w[1] == "ITEM_ROOT"));
-        assert!(args.iter().any(|a| a == "--drive-stop-on-upload-limit"));
+        assert!(!args.iter().any(|a| a == "--drive-stop-on-upload-limit"));
         assert!(makes_own_folder(&folder));
         assert_eq!(item_folder_name(&folder), "Season 1");
         let slashed = QueueItemInput {
