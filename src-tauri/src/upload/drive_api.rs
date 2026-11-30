@@ -162,11 +162,7 @@ pub async fn get_item(
     id: &str,
     resource_key: Option<&str>,
 ) -> Result<DriveItem, String> {
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !valid_id(id) {
         return Err("That is not a Drive file or folder ID.".to_string());
     }
     let token = access_token(sa_path).await?;
@@ -256,6 +252,139 @@ pub fn parse_link(text: &str) -> Option<(String, Option<bool>, Option<String>)> 
     is_id(&id).then_some((id, None, resource_key))
 }
 
+/// Name of the file a test upload creates, and removes again at once.
+pub const TEST_FILE_NAME: &str = ".gdexplorer-account-check";
+
+const TEST_FILE_BODY: &str =
+    "GDExplorer checks whether this service account can upload. Safe to delete.\n";
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Google's error reply as Google's Go client prints it - `Error 403: User
+/// rate limit exceeded., userRateLimitExceeded` - which is what rclone logs,
+/// so one classifier reads both.
+fn describe_refusal(status: reqwest::StatusCode, body: &str) -> String {
+    #[derive(Deserialize)]
+    struct Reply {
+        error: Detail,
+    }
+    #[derive(Deserialize)]
+    struct Detail {
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        errors: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        reason: String,
+    }
+    match serde_json::from_str::<Reply>(body) {
+        Ok(reply) => {
+            let reason = reply
+                .error
+                .errors
+                .first()
+                .map(|item| item.reason.as_str())
+                .unwrap_or_default();
+            format!(
+                "Error {}: {}, {reason}",
+                status.as_u16(),
+                reply.error.message
+            )
+        }
+        Err(_) => format!(
+            "Error {}: {}",
+            status.as_u16(),
+            body.chars().take(300).collect::<String>()
+        ),
+    }
+}
+
+/// Uploads a tiny file into `folder_id` as `sa_path`, then deletes it: the
+/// one sure way to learn whether Google lets the account upload right now. An
+/// account at its daily limit is refused even this, while one that was only
+/// caught by the project's request quota gets it through once the minute has
+/// passed. `Err` carries Google's refusal (see `describe_refusal`) or why the
+/// test could not run.
+pub async fn test_upload(sa_path: &Path, folder_id: &str) -> Result<(), String> {
+    if !valid_id(folder_id) {
+        return Err("No Drive folder to test the upload in.".to_string());
+    }
+    let token = access_token(sa_path).await?;
+    let boundary = "gdexplorer-account-check-boundary";
+    let metadata = serde_json::json!({
+        "name": TEST_FILE_NAME,
+        "parents": [folder_id],
+    });
+    let body = format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata}\r\n--{boundary}\r\nContent-Type: text/plain\r\n\r\n{TEST_FILE_BODY}\r\n--{boundary}--\r\n"
+    );
+    let client = client()?;
+    let response = client
+        .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id")
+        .bearer_auth(&token)
+        .header(
+            "Content-Type",
+            format!("multipart/related; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Google Drive: {e}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(describe_refusal(status, &text));
+    }
+
+    #[derive(Deserialize)]
+    struct Created {
+        id: String,
+    }
+    let Some(id) = serde_json::from_str::<Created>(&text)
+        .ok()
+        .map(|created| created.id)
+        .filter(|id| valid_id(id))
+    else {
+        return Ok(());
+    };
+    remove_test_file(&client, &token, &id).await;
+    Ok(())
+}
+
+/// Deletes the test file, or - where the account may only trash, as a shared
+/// drive's content manager - moves it to the bin. Failing both is logged and
+/// otherwise ignored: the test itself has already answered.
+async fn remove_test_file(client: &reqwest::Client, token: &str, id: &str) {
+    let url = format!("https://www.googleapis.com/drive/v3/files/{id}?supportsAllDrives=true");
+    let deleted = client
+        .delete(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success());
+    if deleted {
+        return;
+    }
+    let trashed = client
+        .patch(&url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "trashed": true }))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success());
+    if !trashed {
+        log::warn!(target: "rclone", "sa.test_file_left id={id}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +472,18 @@ mod tests {
         assert_eq!(parse_link(id), Some((id.to_string(), None, None)));
         assert_eq!(parse_link("https://example.com/folders/abc"), None);
         assert_eq!(parse_link("not a link"), None);
+    }
+
+    #[test]
+    fn a_refusal_reads_the_way_rclone_logs_it() {
+        let body = r#"{"error":{"code":403,"message":"User rate limit exceeded.","errors":[{"message":"User rate limit exceeded.","domain":"usageLimits","reason":"userRateLimitExceeded"}]}}"#;
+        assert_eq!(
+            describe_refusal(reqwest::StatusCode::FORBIDDEN, body),
+            "Error 403: User rate limit exceeded., userRateLimitExceeded"
+        );
+        assert_eq!(
+            describe_refusal(reqwest::StatusCode::BAD_GATEWAY, "<html>"),
+            "Error 502: <html>"
+        );
     }
 }

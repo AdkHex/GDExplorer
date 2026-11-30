@@ -119,6 +119,8 @@ const GeneralPaneForm: React.FC<{
   )
   const [lastSavedServiceAccountFolder, setLastSavedServiceAccountFolder] =
     useState<string>(() => preferences.serviceAccountFolderPath ?? '')
+  const [backupServiceAccountFolder, setBackupServiceAccountFolder] =
+    useState<string>(() => preferences.backupServiceAccountFolderPath ?? '')
   const [maxConcurrentInput, setMaxConcurrentInput] = useState<string>(() =>
     String(preferences.maxConcurrentUploads ?? 3)
   )
@@ -247,6 +249,37 @@ const GeneralPaneForm: React.FC<{
     } catch {
       setServiceAccountFolder(lastSavedServiceAccountFolder)
     }
+  }
+
+  const saveBackupServiceAccountFolder = async (folderPath: string | null) => {
+    const previous = backupServiceAccountFolder
+    setBackupServiceAccountFolder(folderPath ?? '')
+    try {
+      await savePreferences.mutateAsync({
+        backupServiceAccountFolderPath: folderPath,
+      })
+    } catch {
+      setBackupServiceAccountFolder(previous)
+    }
+  }
+
+  const handleBrowseBackupServiceAccountsFolder = async () => {
+    const selection = await open({
+      directory: true,
+      multiple: false,
+      title: 'Select the backup service account folder',
+    })
+    if (!selection) return
+    const folderPath = Array.isArray(selection) ? selection[0] : selection
+    if (!folderPath) return
+    if (folderPath === serviceAccountFolder) {
+      toast.error('That is the main folder', {
+        description:
+          'A backup folder needs other service accounts - ideally from another Cloud project, which has its own request quota.',
+      })
+      return
+    }
+    await saveBackupServiceAccountFolder(folderPath)
   }
 
   const handleSaveMaxConcurrent = () => {
@@ -644,6 +677,36 @@ const GeneralPaneForm: React.FC<{
             >
               Browse…
             </Button>
+          </div>
+        </SettingsField>
+
+        <SettingsField
+          label="Backup service account folder (optional)"
+          description="Used for uploads only while every account in the main folder is set aside at its limit; uploads go back to the main folder as soon as one frees up. Accounts from another Cloud project work best, since a project's accounts share one request quota. Copies of main accounts are ignored."
+        >
+          <div className="flex items-center gap-2">
+            <Input
+              value={backupServiceAccountFolder}
+              placeholder="No backup folder"
+              readOnly
+            />
+            <Button
+              type="button"
+              onClick={handleBrowseBackupServiceAccountsFolder}
+              disabled={savePreferences.isPending}
+            >
+              Browse…
+            </Button>
+            {backupServiceAccountFolder ? (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void saveBackupServiceAccountFolder(null)}
+                disabled={savePreferences.isPending}
+              >
+                Remove
+              </Button>
+            ) : null}
           </div>
         </SettingsField>
 

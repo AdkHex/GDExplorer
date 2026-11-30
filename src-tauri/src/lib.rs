@@ -207,6 +207,7 @@ async fn start_upload(
         .clone()
         .ok_or_else(|| "Service Account folder path is not set in Preferences.".to_string())?;
 
+    let backup_service_account_folder = preferences.backup_service_account_folder_path.clone();
     let max_concurrent = preferences.max_concurrent_uploads;
 
     // Each item carries its own destination so one run can fan out to several
@@ -266,6 +267,7 @@ async fn start_upload(
             prefs,
             max_concurrent,
             service_account_folder,
+            backup_service_account_folder,
             queue_rx,
             tallies,
         )
@@ -556,6 +558,7 @@ async fn restart_items(
 /// upload may use every account again. Returns how many were set aside.
 #[tauri::command]
 fn reset_account_limits(app: AppHandle) -> usize {
+    upload::account_check::forget();
     upload::account_limits::clear(&app)
 }
 
@@ -572,17 +575,46 @@ fn forget_upload_items(args: ItemIdsArgs) {
     upload::events::forget(&args.item_ids);
 }
 
-/// How much each service account has uploaded today, and which are set aside
-/// at the daily limit.
+/// How much each service account has uploaded today, which are set aside and
+/// why, and what the latest tests found.
 #[tauri::command]
-async fn account_usage(app: AppHandle) -> Result<Vec<upload::rclone::AccountUsage>, String> {
+async fn account_usage(app: AppHandle) -> Result<upload::rclone::AccountsReport, String> {
     let preferences = load_preferences(app.clone()).await?;
     let folder = preferences
         .service_account_folder_path
         .ok_or_else(|| "Service Account folder path is not set in Preferences.".to_string())?;
-    tokio::task::spawn_blocking(move || upload::rclone::account_usage_report(&app, &folder))
-        .await
-        .map_err(|e| format!("Could not read the accounts: {e}"))?
+    let backup = preferences.backup_service_account_folder_path;
+    tokio::task::spawn_blocking(move || {
+        upload::rclone::account_usage_report(&app, &folder, backup.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Could not read the accounts: {e}"))?
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckAccountsArgs {
+    destination_folder_id: String,
+}
+
+/// Tests every service account with a tiny upload into the destination, to
+/// tell an account's own daily limit from the project's request quota and
+/// from a full destination. Returns how many accounts were tested.
+#[tauri::command]
+async fn check_accounts(app: AppHandle, args: CheckAccountsArgs) -> Result<usize, String> {
+    let preferences = load_preferences(app.clone()).await?;
+    service::ensure_unlocked(&app)?;
+    let folder = preferences
+        .service_account_folder_path
+        .clone()
+        .ok_or_else(|| "Service Account folder path is not set in Preferences.".to_string())?;
+    upload::rclone::check_accounts(
+        &app,
+        &folder,
+        preferences.backup_service_account_folder_path.as_deref(),
+        args.destination_folder_id.trim(),
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -899,6 +931,10 @@ pub struct AppPreferences {
     pub close_to_tray: bool,
     #[serde(alias = "serviceAccountJsonPath")]
     pub service_account_folder_path: Option<String>,
+    /// A second folder of service accounts, used for uploads only while no
+    /// account of the main folder can take one - every one at its limit.
+    #[serde(default)]
+    pub backup_service_account_folder_path: Option<String>,
     pub max_concurrent_uploads: u8,
     pub upload_chunk_size_mib: u32,
     #[serde(default = "default_rclone_path")]
@@ -952,6 +988,7 @@ impl Default for AppPreferences {
             show_tray_icon: true,
             close_to_tray: false,
             service_account_folder_path: None,
+            backup_service_account_folder_path: None,
             max_concurrent_uploads: 3,
             // These are the values the app shipped with in January, which
             // measurably uploaded faster than every "tuned" set that followed.
@@ -1150,6 +1187,7 @@ async fn save_preferences(app: AppHandle, preferences: AppPreferences) -> Result
     validate_rclone_exclude_patterns(&preferences.rclone_exclude_patterns)?;
     validate_rclone_extra_args(&preferences.rclone_extra_args)?;
     validate_service_account_json_path(&preferences.service_account_folder_path)?;
+    validate_service_account_json_path(&preferences.backup_service_account_folder_path)?;
     validate_destination_presets(&preferences.destination_presets)?;
 
     log::debug!("Saving preferences to disk: {preferences:?}");
@@ -1807,6 +1845,7 @@ pub fn run() {
             upload_snapshot,
             forget_upload_items,
             account_usage,
+            check_accounts,
             resolve_drive_source,
             list_item_files,
             rclone_tools::install_rclone,

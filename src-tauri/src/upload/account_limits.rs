@@ -1,25 +1,25 @@
-//! Service accounts that have hit Google's daily upload limit.
+//! Service accounts that uploads skip for now, and why.
 //!
-//! Google lets one account upload about 750 GB a day. Past that, every upload
-//! on the account fails with `403 User rate limit exceeded.` until the window
-//! rolls over, and the upload carries on on another account.
+//! Google refuses an upload with the same `403 User rate limit exceeded.` in
+//! two quite different cases:
 //!
-//! Google sends that same message for a short burst of rate limiting, too -
-//! and every account in one Cloud project shares the project's request quota.
-//! Version 0.2.36 set an account aside for a whole day on the first such
-//! error, then moved straight on to the next account, which hit the same
-//! burst: all 80 accounts of one project were "at the daily limit" within a
-//! minute, having uploaded nothing. So an account is now set aside in two
-//! steps:
+//! * the account has used its 750 GB for the day - it stays refused until 24
+//!   hours have passed;
+//! * the Cloud project ran out of its per-minute request quota - every
+//!   account in the project is refused for a minute or so. All the accounts
+//!   of one project share that quota.
 //!
-//! * the first hit (a *strike*) sets it aside for `FIRST_COOLDOWN`, long
-//!   enough for a burst to pass;
-//! * a second hit within a day, with no successful upload in between, is the
-//!   real daily limit: set aside for `CONFIRMED`.
+//! The words cannot tell them apart, and treating every refusal as the daily
+//! limit set all 80 accounts of a project aside for a day within a minute. So
+//! a refusal only pauses the account briefly (`Hold::Unconfirmed`), and
+//! `account_check` then tests it with a tiny upload, beside another account of
+//! the same project: only an account refused while another one can upload -
+//! or while nothing else is uploading on the project - is held for the day
+//! (`Hold::DailyLimit`).
 //!
-//! A successful upload clears the account's strikes. When every account is
-//! set aside, `release_oldest` lets the uploads try one again now and then,
-//! so a wrong mark costs minutes, not a day. A manual reset clears everything.
+//! A successful upload clears the account. When every account is set aside,
+//! `release_oldest` lets the uploads try one again now and then. A manual
+//! reset clears everything.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,15 +30,35 @@ use tauri::{AppHandle, Manager};
 
 const FILE_NAME: &str = "account-limits.json";
 
-/// How long an account is set aside after its first hit.
+/// The longest an account is set aside on a refusal nobody has confirmed. The
+/// test upload normally settles it within a few minutes.
 pub const FIRST_COOLDOWN: Duration = Duration::from_secs(20 * 60);
 
-/// How long an account is set aside once a second hit confirms the limit.
-/// Google's window is a rolling day.
+/// How long an account is held once its daily limit is confirmed: Google lets
+/// it upload again once 24 hours have passed.
 pub const CONFIRMED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Strikes older than this are forgotten.
 const STRIKE_MEMORY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What an account is set aside for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Hold {
+    /// Refused with the limit message, not yet tested: its daily limit or the
+    /// project's request quota.
+    #[default]
+    Unconfirmed,
+    /// A test upload confirmed the account's own daily limit.
+    DailyLimit,
+    /// A test upload was refused on every account of the project while
+    /// uploads were running: the project's request quota, not this account.
+    ProjectQuota,
+    /// The account cannot write into the destination.
+    NoAccess,
+    /// Google would not sign the account in.
+    KeyRejected,
+}
 
 /// Why and until when one account is set aside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,11 +68,16 @@ pub struct Mark {
     pub since: u64,
     /// Unix seconds until which uploads skip the account.
     pub until: u64,
-    /// Hits since the account last uploaded successfully.
+    /// Refusals since the account last uploaded successfully.
     pub strikes: u32,
-    /// What rclone said, for the accounts window.
+    /// What Google said, for the accounts window.
     #[serde(default)]
     pub reason: String,
+    #[serde(default)]
+    pub hold: Hold,
+    /// How the app knows, in a sentence, for the accounts window.
+    #[serde(default)]
+    pub evidence: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -85,8 +110,9 @@ fn path(app: &AppHandle) -> Option<PathBuf> {
 }
 
 /// The marks in a stored file. A day-long mark from 0.2.36/0.2.37 becomes a
-/// first strike from when it was made, so one that was a false alarm is
-/// already over - those versions marked every account of a project at once.
+/// short pause from when it was made, and so does a mark 0.2.38 held for a
+/// day on a second refusal: neither was ever tested, and those versions set
+/// every account of a project aside at once.
 fn parse(bytes: &[u8]) -> HashMap<String, Mark> {
     let Ok(store) = serde_json::from_slice::<Store>(bytes) else {
         return HashMap::new();
@@ -98,7 +124,14 @@ fn parse(bytes: &[u8]) -> HashMap<String, Mark> {
             until: hit_at + FIRST_COOLDOWN.as_secs(),
             strikes: 1,
             reason: String::new(),
+            hold: Hold::Unconfirmed,
+            evidence: String::new(),
         });
+    }
+    for mark in marks.values_mut() {
+        if mark.hold == Hold::Unconfirmed {
+            mark.until = mark.until.min(mark.since + FIRST_COOLDOWN.as_secs());
+        }
     }
     marks
 }
@@ -133,21 +166,23 @@ fn prune(marks: &mut HashMap<String, Mark>, now: u64) {
     marks.retain(|_, mark| mark.since >= oldest || mark.until > now);
 }
 
-/// Records a hit on an existing mark (or none), as of `now`.
+/// Records a refusal on an existing mark (or none), as of `now`. However
+/// often it happens, a refusal alone only pauses the account: what it means
+/// is for the test upload to say. A verdict still in force is kept.
 fn strike(previous: Option<&Mark>, now: u64, reason: &str) -> Mark {
+    if let Some(mark) = previous.filter(|mark| mark.hold != Hold::Unconfirmed && mark.until > now) {
+        return mark.clone();
+    }
     let strikes = previous
         .filter(|mark| mark.since >= now.saturating_sub(STRIKE_MEMORY.as_secs()))
         .map_or(1, |mark| mark.strikes + 1);
-    let hold = if strikes >= 2 {
-        CONFIRMED
-    } else {
-        FIRST_COOLDOWN
-    };
     Mark {
         since: now,
-        until: now + hold.as_secs(),
+        until: now + FIRST_COOLDOWN.as_secs(),
         strikes,
         reason: reason.chars().take(300).collect(),
+        hold: Hold::Unconfirmed,
+        evidence: String::new(),
     }
 }
 
@@ -198,8 +233,8 @@ pub fn is_limited(sa_path: &Path) -> bool {
     mark_of(sa_path).is_some()
 }
 
-/// Records that `sa_path` was refused with the daily-limit error. Returns how
-/// long it is set aside.
+/// Records that `sa_path` was refused with the limit message, pausing it until
+/// a test upload says what it was. Returns how long it is set aside.
 pub fn mark(app: &AppHandle, sa_path: &Path, reason: &str) -> Duration {
     let (mark, snapshot) = with_marks(Some(app), |marks| {
         let now = now_secs();
@@ -209,16 +244,71 @@ pub fn mark(app: &AppHandle, sa_path: &Path, reason: &str) -> Duration {
         (mark, marks.clone())
     });
     write(app, &snapshot);
-    let hold = Duration::from_secs(mark.until - mark.since);
+    let hold = Duration::from_secs(mark.until.saturating_sub(now_secs()));
     log::warn!(
         target: "rclone",
-        "sa.daily_limit sa={} strikes={} set_aside_min={} reason={}",
+        "sa.refused sa={} strikes={} hold={:?} set_aside_min={} reason={}",
         sa_path.to_string_lossy(),
         mark.strikes,
+        mark.hold,
         hold.as_secs() / 60,
         mark.reason
     );
     hold
+}
+
+/// Records what a test said about `sa_path`: holds it for `hold` until
+/// `until` (Unix seconds), with `evidence` saying how the app knows. Keeps the
+/// time of the refusal it explains, and what Google said then.
+pub fn settle(
+    app: &AppHandle,
+    sa_path: &Path,
+    hold: Hold,
+    until: u64,
+    reason: &str,
+    evidence: &str,
+) {
+    let snapshot = with_marks(Some(app), |marks| {
+        let now = now_secs();
+        let entry = marks.entry(key(sa_path)).or_insert(Mark {
+            since: now,
+            until,
+            strikes: 1,
+            reason: String::new(),
+            hold,
+            evidence: String::new(),
+        });
+        entry.until = until;
+        entry.hold = hold;
+        entry.evidence = evidence.chars().take(300).collect();
+        if !reason.is_empty() {
+            entry.reason = reason.chars().take(300).collect();
+        }
+        marks.clone()
+    });
+    write(app, &snapshot);
+    log::warn!(
+        target: "rclone",
+        "sa.settled sa={} hold={hold:?} until={until} evidence={evidence}",
+        sa_path.to_string_lossy()
+    );
+}
+
+/// A test upload went through: whatever refused `sa_path` was not its daily
+/// limit. Wakes uploads waiting for an account.
+pub fn release(app: &AppHandle, sa_path: &Path) {
+    let snapshot = with_marks(Some(app), |marks| {
+        marks.remove(&key(sa_path)).map(|_| marks.clone())
+    });
+    if let Some(snapshot) = snapshot {
+        write(app, &snapshot);
+        log::info!(
+            target: "rclone",
+            "sa.released sa={}",
+            sa_path.to_string_lossy()
+        );
+        cleared().notify_waiters();
+    }
 }
 
 /// The account uploaded fine: whatever hit it before was not the daily limit.
@@ -246,8 +336,8 @@ pub fn recent_hits(window: Duration) -> usize {
 }
 
 /// Lets uploads try the account among `accounts` that was set aside longest
-/// ago, keeping its strikes: if it is refused again the second strike holds it
-/// for a day; if it uploads, `note_success` clears it. Returns that account.
+/// ago, keeping its strikes: if it is refused again it is tested again; if it
+/// uploads, `note_success` clears it. Returns that account.
 pub fn release_oldest(accounts: &[PathBuf]) -> Option<PathBuf> {
     with_marks(None, |marks| {
         let now = now_secs();
@@ -283,21 +373,54 @@ pub fn clear(app: &AppHandle) -> usize {
     cleared
 }
 
+/// Holds `sa_path` for a day, as a confirmed limit, without an app to save it
+/// with. For other modules' tests.
+#[cfg(test)]
+pub fn hold_for_test(sa_path: &Path) {
+    with_marks(None, |marks| {
+        let now = now_secs();
+        marks.insert(
+            key(sa_path),
+            Mark {
+                since: now,
+                until: now + CONFIRMED.as_secs(),
+                strikes: 1,
+                reason: String::new(),
+                hold: Hold::DailyLimit,
+                evidence: String::new(),
+            },
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn mark_with(since: u64, until: u64, strikes: u32, hold: Hold) -> Mark {
+        Mark {
+            since,
+            until,
+            strikes,
+            reason: String::new(),
+            hold,
+            evidence: String::new(),
+        }
+    }
+
     #[test]
-    fn a_first_hit_is_a_short_pause_and_a_second_is_the_day() {
+    fn a_refusal_alone_never_holds_an_account_for_the_day() {
         let now = 1_000_000;
         let first = strike(None, now, "User rate limit exceeded.");
         assert_eq!(first.strikes, 1);
+        assert_eq!(first.hold, Hold::Unconfirmed);
         assert_eq!(first.until - now, FIRST_COOLDOWN.as_secs());
 
+        // 0.2.38 held the account for a day here; now only a test can.
         let later = now + 30 * 60;
         let second = strike(Some(&first), later, "again");
         assert_eq!(second.strikes, 2);
-        assert_eq!(second.until - later, CONFIRMED.as_secs());
+        assert_eq!(second.until - later, FIRST_COOLDOWN.as_secs());
 
         // A hit long after the last one starts over.
         let next_day = later + STRIKE_MEMORY.as_secs() + 1;
@@ -305,7 +428,22 @@ mod tests {
     }
 
     #[test]
-    fn day_long_marks_from_the_last_version_become_first_strikes() {
+    fn a_confirmed_limit_is_not_shortened_by_another_refusal() {
+        let now = 1_000_000;
+        let confirmed = mark_with(
+            now - 60,
+            now - 60 + CONFIRMED.as_secs(),
+            1,
+            Hold::DailyLimit,
+        );
+        assert_eq!(strike(Some(&confirmed), now, "again"), confirmed);
+        // Once it has run out, a refusal is a fresh, untested one.
+        let after = confirmed.until + 1;
+        assert_eq!(strike(Some(&confirmed), after, "").hold, Hold::Unconfirmed);
+    }
+
+    #[test]
+    fn untested_day_long_marks_from_earlier_versions_become_short_pauses() {
         let hit_at = 1_000_000;
         let old = format!(r#"{{"accounts":{{"/sa/1.json":{hit_at}}}}}"#);
         let marks = parse(old.as_bytes());
@@ -313,12 +451,27 @@ mod tests {
         assert_eq!(mark.strikes, 1);
         assert_eq!(mark.until, hit_at + FIRST_COOLDOWN.as_secs());
 
-        let current = serde_json::to_vec(&Store {
-            marks: marks.clone(),
+        // 0.2.38 held a second refusal for a day, untested.
+        let held = format!(
+            r#"{{"marks":{{"/sa/2.json":{{"since":{hit_at},"until":{},"strikes":2,"reason":"x"}}}}}}"#,
+            hit_at + CONFIRMED.as_secs()
+        );
+        let mark = &parse(held.as_bytes())["/sa/2.json"];
+        assert_eq!(mark.hold, Hold::Unconfirmed);
+        assert_eq!(mark.until, hit_at + FIRST_COOLDOWN.as_secs());
+
+        // A confirmed one keeps its day.
+        let mut confirmed = HashMap::new();
+        confirmed.insert(
+            "/sa/3.json".to_string(),
+            mark_with(hit_at, hit_at + CONFIRMED.as_secs(), 1, Hold::DailyLimit),
+        );
+        let stored = serde_json::to_vec(&Store {
+            marks: confirmed.clone(),
             accounts: HashMap::new(),
         })
         .unwrap();
-        assert_eq!(parse(&current), marks);
+        assert_eq!(parse(&stored), confirmed);
         assert!(parse(b"not json").is_empty());
     }
 
@@ -331,12 +484,7 @@ mod tests {
             for (path, since) in [(&older, now - 600), (&newer, now - 60)] {
                 marks.insert(
                     key(path),
-                    Mark {
-                        since,
-                        until: since + CONFIRMED.as_secs(),
-                        strikes: 2,
-                        reason: String::new(),
-                    },
+                    mark_with(since, since + CONFIRMED.as_secs(), 1, Hold::DailyLimit),
                 );
             }
         });
@@ -347,9 +495,11 @@ mod tests {
         );
         assert!(!is_limited(&older), "free to try");
         assert!(is_limited(&newer));
-        // It keeps its strikes, so a refusal now holds it for the day again.
+        // It keeps its strikes; a refusal now is tested again.
         let kept = with_marks(None, |marks| marks[&key(&older)].clone());
-        assert_eq!(strike(Some(&kept), now, "").strikes, 3);
+        let again = strike(Some(&kept), now, "");
+        assert_eq!(again.strikes, 2);
+        assert_eq!(again.hold, Hold::Unconfirmed);
     }
 
     #[test]
@@ -358,21 +508,16 @@ mod tests {
         let mut marks = HashMap::from([
             (
                 "recent".to_string(),
-                Mark {
-                    since: now - 60,
-                    until: now - 1,
-                    strikes: 1,
-                    reason: String::new(),
-                },
+                mark_with(now - 60, now - 1, 1, Hold::Unconfirmed),
             ),
             (
                 "stale".to_string(),
-                Mark {
-                    since: now - STRIKE_MEMORY.as_secs() - 1,
-                    until: now - 10,
-                    strikes: 1,
-                    reason: String::new(),
-                },
+                mark_with(
+                    now - STRIKE_MEMORY.as_secs() - 1,
+                    now - 10,
+                    1,
+                    Hold::Unconfirmed,
+                ),
             ),
         ]);
         prune(&mut marks, now);

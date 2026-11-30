@@ -14,6 +14,11 @@ export interface AppPreferences {
   /** Closing the window hides it instead of quitting. Needs the tray icon. */
   closeToTray: boolean
   serviceAccountFolderPath: string | null
+  /**
+   * A second folder of service accounts, used for uploads only while every
+   * account of the main folder is set aside.
+   */
+  backupServiceAccountFolderPath: string | null
   maxConcurrentUploads: number
   uploadChunkSizeMib: number
   rclonePath: string
@@ -65,6 +70,7 @@ export const defaultPreferences: AppPreferences = {
   showTrayIcon: true,
   closeToTray: false,
   serviceAccountFolderPath: null,
+  backupServiceAccountFolderPath: null,
   maxConcurrentUploads: 3,
   // Must match `AppPreferences::default()` in src-tauri/src/lib.rs. They had
   // drifted to 256/16/16 here, so a failed preferences load seeded the cache

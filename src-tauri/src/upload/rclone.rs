@@ -1,3 +1,4 @@
+use crate::upload::account_check;
 use crate::upload::account_limits;
 use crate::upload::account_usage;
 use crate::upload::drive_api;
@@ -56,6 +57,9 @@ pub struct RclonePreferences {
 struct ServiceAccountFile {
     path: PathBuf,
     email: Option<String>,
+    /// From the backup folder: used for uploads only while no account of the
+    /// main folder can take one.
+    backup: bool,
     last_used: u64,
     /// Times a process on this account was restarted for crawling. Such an
     /// account is picked only once every account with fewer marks has been.
@@ -252,16 +256,21 @@ const MAX_ERROR_DETAIL: usize = 600;
 /// pulls from a channel owned by `UploadControl`, so items can be appended to a
 /// running job. Workers exit only when that sender is dropped (cancel, or a new
 /// job replacing this one).
+#[allow(clippy::too_many_arguments)]
 pub async fn run_rclone_job(
     app: AppHandle,
     control: UploadControlHandle,
     prefs: RclonePreferences,
     max_concurrent: u8,
     service_account_folder: String,
+    backup_service_account_folder: Option<String>,
     queue_rx: mpsc::UnboundedReceiver<QueueItemInput>,
     tallies: Arc<JobTallies>,
 ) -> Result<(), String> {
-    let mut sa_files = load_service_account_files(&service_account_folder)?;
+    let mut sa_files = load_account_pool(
+        &service_account_folder,
+        backup_service_account_folder.as_deref(),
+    )?;
     if sa_files.is_empty() {
         return Err(
             "No valid service account JSON files found in the selected folder.".to_string(),
@@ -282,10 +291,11 @@ pub async fn run_rclone_job(
         .iter()
         .filter(|account| account_limits::is_limited(&account.path))
         .count();
-    if !recently_slow.is_empty() || limited > 0 {
+    let backups = sa_files.iter().filter(|account| account.backup).count();
+    if !recently_slow.is_empty() || limited > 0 || backups > 0 {
         log::info!(
             target: "rclone",
-            "sa.pool_loaded accounts={} recently_slow={} daily_limited={limited}",
+            "sa.pool_loaded accounts={} backup={backups} recently_slow={} set_aside={limited}",
             sa_files.len(),
             recently_slow.len()
         );
@@ -1807,13 +1817,13 @@ async fn run_on_best_account(
     let lanes = {
         // Only accounts with upload allowance left can take a lane; racing
         // fewer than there are lanes would put two lanes on one account.
-        let pool = job
-            .sa_pool
-            .lock()
-            .await
-            .iter()
-            .filter(|account| !account_limits::is_limited(&account.path))
-            .count();
+        let pool = {
+            let pool = job.sa_pool.lock().await;
+            let backup = uses_backup(&pool);
+            pool.iter()
+                .filter(|account| account.backup == backup && can_take_upload(account))
+                .count()
+        };
         let outstanding = job.tallies.outstanding.load(Ordering::Relaxed);
         if raceable && outstanding <= RACE_MAX_OUTSTANDING {
             RACE_LANES.min(pool)
@@ -2054,6 +2064,9 @@ async fn run_rclone_command(
         .ok_or_else(|| "Failed to get rclone process id".to_string())?;
     // Known to the app's exit handler, so quitting does not leave it running.
     let _tracked = TrackedProcess::new(pid);
+    // Says the project's request quota is in use, for as long as this runs;
+    // see `account_check::quiet`.
+    let _active = account_check::active(&account_check::project_of(sa_email.as_deref()));
 
     let (done_tx, done_rx) = watch::channel(false);
     // The monitor observes pause/cancel but does not own the child, so it asks
@@ -2280,7 +2293,16 @@ async fn run_rclone_command(
         .find(|line| is_daily_limit_error(line))
         .cloned();
     if stop_reason == StopReason::DailyLimit || (!status.success() && limit_line.is_some()) {
-        account_limits::mark(app, sa_path, limit_line.as_deref().unwrap_or_default());
+        // Paused, not yet held for the day: the same words also mean the
+        // project's request quota ran out. A test upload says which.
+        let accounts = check_accounts_of(&job.sa_pool.lock().await);
+        account_check::refused(
+            app,
+            sa_path,
+            limit_line.as_deref().unwrap_or_default(),
+            accounts,
+            &item.destination_folder_id,
+        );
         if let Some((race, lane)) = &race {
             race.withdraw(*lane);
         }
@@ -2415,17 +2437,11 @@ fn extract_log_error(line: &str) -> Option<String> {
 /// drive is full, or the destination is not in a shared drive at all - so
 /// another account would fail the same way, and it is left out: marking every
 /// account in turn would only lock them all out for a day.
+///
+/// Google words the project's per-minute request quota the same way, so this
+/// only says the account was refused; `account_check` tests what it was.
 fn is_daily_limit_error(message: &str) -> bool {
-    if is_storage_error(message) {
-        return false;
-    }
-    message.contains("User rate limit exceeded., userRateLimitExceeded")
-        || message.contains("Received upload limit error")
-}
-
-fn is_storage_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    lower.contains("storagequotaexceeded") || lower.contains("storage quota")
+    account_check::classify(message) == Some(account_check::Cause::LimitOrQuota)
 }
 
 /// The line itself when it is part of a Go crash headline - `panic: ...`,
@@ -3346,28 +3362,51 @@ pub async fn resolve_drive_source(
 pub struct AccountUsage {
     pub file: String,
     pub email: Option<String>,
+    /// The Cloud project, whose request quota all its accounts share.
+    pub project: String,
+    /// From the backup folder.
+    pub backup: bool,
     /// Bytes this app uploaded or copied on the account over the last day.
     pub used_bytes: u64,
     pub limit_bytes: u64,
-    /// Unix seconds until which the account is set aside, having hit the limit.
+    /// Unix seconds until which the account is set aside.
     pub limited_until: Option<u64>,
-    /// Refusals since its last good upload: one is a short pause, two the
-    /// confirmed daily limit.
+    /// What it is set aside for, while it is.
+    pub hold: Option<account_limits::Hold>,
+    /// Refusals since its last good upload.
     pub strikes: u32,
     /// What Google said when it last refused the account.
     pub reason: Option<String>,
+    /// How the app knows why it is set aside.
+    pub evidence: Option<String>,
+    /// The latest test upload, this run.
+    pub check: Option<account_check::CheckResult>,
     /// Unix seconds at which its oldest counted upload leaves the day.
     pub eases_at: Option<u64>,
 }
 
-/// The daily usage of every account in the folder, by file name.
+/// Every account, main and backup, and what is known about the destination.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsReport {
+    pub accounts: Vec<AccountUsage>,
+    pub destination_problem: Option<account_check::DestinationProblem>,
+    /// Whether uploads are drawing on the backup folder right now.
+    pub using_backup: bool,
+    pub has_backup_folder: bool,
+}
+
+/// The daily usage and state of every account, main folder first.
 pub fn account_usage_report(
     app: &AppHandle,
     service_account_folder: &str,
-) -> Result<Vec<AccountUsage>, String> {
+    backup_service_account_folder: Option<&str>,
+) -> Result<AccountsReport, String> {
     account_usage::load(app);
     account_limits::load(app);
-    let mut accounts: Vec<AccountUsage> = load_service_account_files(service_account_folder)?
+    let pool = load_account_pool(service_account_folder, backup_service_account_folder)?;
+    let using_backup = pool.iter().any(|account| account.backup) && uses_backup(&pool);
+    let mut accounts: Vec<AccountUsage> = pool
         .into_iter()
         .map(|account| {
             let mark = account_limits::mark_of(&account.path);
@@ -3377,20 +3416,54 @@ pub fn account_usage_report(
                     .file_name()
                     .map(|name| name.to_string_lossy().to_string())
                     .unwrap_or_default(),
+                project: account_check::project_of(account.email.as_deref()),
                 email: account.email.clone(),
+                backup: account.backup,
                 used_bytes: account_usage::used(&account.path),
                 limit_bytes: account_usage::DAILY_LIMIT_BYTES,
                 limited_until: mark.as_ref().map(|mark| mark.until),
+                hold: mark.as_ref().map(|mark| mark.hold),
                 strikes: mark.as_ref().map_or(0, |mark| mark.strikes),
                 reason: mark
-                    .map(|mark| mark.reason)
+                    .as_ref()
+                    .map(|mark| mark.reason.clone())
                     .filter(|reason| !reason.is_empty()),
+                evidence: mark
+                    .map(|mark| mark.evidence)
+                    .filter(|evidence| !evidence.is_empty()),
+                check: account_check::result_of(&account.path),
                 eases_at: account_usage::eases_at(&account.path),
             }
         })
         .collect();
-    accounts.sort_by(|a, b| a.file.cmp(&b.file));
-    Ok(accounts)
+    accounts.sort_by(|a, b| (a.backup, &a.file).cmp(&(b.backup, &b.file)));
+    Ok(AccountsReport {
+        accounts,
+        destination_problem: account_check::destination_problem(),
+        using_backup,
+        has_backup_folder: backup_service_account_folder
+            .is_some_and(|folder| !folder.trim().is_empty()),
+    })
+}
+
+/// Tests every account, main and backup, with a tiny upload into
+/// `folder_id`, and holds or frees each by the result. See
+/// `account_check::check_all`.
+pub async fn check_accounts(
+    app: &AppHandle,
+    service_account_folder: &str,
+    backup_service_account_folder: Option<&str>,
+    folder_id: &str,
+) -> Result<usize, String> {
+    account_usage::load(app);
+    account_limits::load(app);
+    let pool = load_account_pool(service_account_folder, backup_service_account_folder)?;
+    if pool.is_empty() {
+        return Err(
+            "No valid service account JSON files found in the selected folder.".to_string(),
+        );
+    }
+    Ok(account_check::check_all(app, check_accounts_of(&pool), folder_id).await)
 }
 
 pub async fn search_remote_folders(
@@ -3682,6 +3755,7 @@ fn load_service_account_files(folder: &str) -> Result<Vec<ServiceAccountFile>, S
         accounts.push(ServiceAccountFile {
             path,
             email,
+            backup: false,
             last_used: 0,
             slow_marks: 0,
         });
@@ -3694,6 +3768,75 @@ fn load_service_account_files(folder: &str) -> Result<Vec<ServiceAccountFile>, S
     // idle. Start each job somewhere else, so the wear spreads.
     rotate_randomly(&mut accounts);
     Ok(accounts)
+}
+
+/// The main folder's accounts, then the backup folder's. A backup account that
+/// is also in the main folder - the same address, copied over - is left out:
+/// it shares that account's daily limit, so it could not stand in for it.
+/// A backup folder that cannot be read is logged and skipped, so it never
+/// stops the main accounts from uploading.
+fn load_account_pool(
+    main_folder: &str,
+    backup_folder: Option<&str>,
+) -> Result<Vec<ServiceAccountFile>, String> {
+    let mut accounts = load_service_account_files(main_folder)?;
+    let Some(backup_folder) = backup_folder
+        .map(str::trim)
+        .filter(|folder| !folder.is_empty())
+    else {
+        return Ok(accounts);
+    };
+    let backups = match load_service_account_files(backup_folder) {
+        Ok(backups) => backups,
+        Err(err) => {
+            log::warn!(target: "rclone", "sa.backup_folder_unreadable err={err}");
+            return Ok(accounts);
+        }
+    };
+    let known: HashSet<String> = accounts
+        .iter()
+        .filter_map(|account| account.email.clone())
+        .collect();
+    let paths: HashSet<PathBuf> = accounts
+        .iter()
+        .map(|account| account.path.clone())
+        .collect();
+    for mut account in backups {
+        let duplicate = paths.contains(&account.path)
+            || account
+                .email
+                .as_ref()
+                .is_some_and(|email| known.contains(email));
+        if duplicate {
+            continue;
+        }
+        account.backup = true;
+        accounts.push(account);
+    }
+    Ok(accounts)
+}
+
+/// The accounts a test may use, as `account_check` wants them.
+fn check_accounts_of(pool: &[ServiceAccountFile]) -> Vec<account_check::Account> {
+    pool.iter()
+        .map(|account| account_check::Account {
+            path: account.path.clone(),
+            email: account.email.clone(),
+        })
+        .collect()
+}
+
+/// Whether an upload could start on `account` now.
+fn can_take_upload(account: &ServiceAccountFile) -> bool {
+    !account_limits::is_limited(&account.path)
+}
+
+/// Whether uploads draw on the backup folder right now: only while no account
+/// of the main folder can take one.
+fn uses_backup(pool: &[ServiceAccountFile]) -> bool {
+    !pool
+        .iter()
+        .any(|account| !account.backup && can_take_upload(account))
 }
 
 /// Rotates the pool by a random offset, so successive jobs start on
@@ -3753,15 +3896,20 @@ async fn select_service_account(
         Purpose::Metadata => guard
             .iter()
             .enumerate()
-            .min_by_key(|(_, entry)| (entry.slow_marks, entry.last_used))
+            .min_by_key(|(_, entry)| (entry.backup, entry.slow_marks, entry.last_used))
             .map(|(idx, _)| idx),
         Purpose::Upload { needed } => {
+            // The backup folder only once no main account can take it.
+            let backup = uses_backup(&guard);
             let open: Vec<(usize, u64)> = guard
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| !account_limits::is_limited(&entry.path))
+                .filter(|(_, entry)| entry.backup == backup && can_take_upload(entry))
                 .map(|(idx, entry)| (idx, account_usage::headroom(&entry.path)))
                 .collect();
+            if backup && !open.is_empty() {
+                log::info!(target: "rclone", "sa.using_backup_folder open={}", open.len());
+            }
             let fits = open
                 .iter()
                 .filter(|(_, headroom)| *headroom >= needed)
@@ -4760,6 +4908,7 @@ mod tests {
         let account = |name: &str, last_used| ServiceAccountFile {
             path: std::env::temp_dir().join(format!("gdx-headroom-test-{name}.json")),
             email: None,
+            backup: false,
             last_used,
             slow_marks: 0,
         };
@@ -4796,6 +4945,76 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(picked, roomy.path);
+    }
+
+    #[tokio::test]
+    async fn the_backup_folder_is_used_only_once_every_main_account_is_held() {
+        let account = |name: &str, backup: bool, last_used| ServiceAccountFile {
+            path: std::env::temp_dir().join(format!("gdx-backup-test-{name}.json")),
+            email: Some(format!("{name}@project.iam.gserviceaccount.com")),
+            backup,
+            last_used,
+            slow_marks: 0,
+        };
+        // The backup account is the least recently used, and still waits.
+        let main_a = account("main-a", false, 5);
+        let main_b = account("main-b", false, 6);
+        let spare = account("spare", true, 1);
+        let pool = Arc::new(Mutex::new(vec![
+            main_a.clone(),
+            main_b.clone(),
+            spare.clone(),
+        ]));
+        let tick = Arc::new(AtomicU64::new(10));
+        let upload = Purpose::Upload { needed: 1 };
+
+        let (picked, _) = select_service_account(&pool, &tick, upload).await.unwrap();
+        assert_eq!(picked, main_a.path);
+        account_limits::hold_for_test(&main_a.path);
+        let (picked, _) = select_service_account(&pool, &tick, upload).await.unwrap();
+        assert_eq!(picked, main_b.path, "a main account is still free");
+        account_limits::hold_for_test(&main_b.path);
+        let (picked, _) = select_service_account(&pool, &tick, upload).await.unwrap();
+        assert_eq!(picked, spare.path, "every main account is held");
+        assert!(uses_backup(&pool.lock().await));
+
+        account_limits::hold_for_test(&spare.path);
+        let none = select_service_account(&pool, &tick, upload).await;
+        assert_eq!(none.unwrap_err(), ALL_LIMITED);
+    }
+
+    #[test]
+    fn a_backup_copy_of_a_main_account_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("gdx-pool-test-{}", std::process::id()));
+        let (main, backup) = (dir.join("main"), dir.join("backup"));
+        std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        let key = |email: &str| format!(r#"{{"client_email":"{email}"}}"#);
+        std::fs::write(main.join("a.json"), key("a@p.iam.gserviceaccount.com")).unwrap();
+        std::fs::write(
+            backup.join("a-copy.json"),
+            key("a@p.iam.gserviceaccount.com"),
+        )
+        .unwrap();
+        std::fs::write(backup.join("b.json"), key("b@q.iam.gserviceaccount.com")).unwrap();
+
+        let pool =
+            load_account_pool(main.to_str().unwrap(), Some(backup.to_str().unwrap())).unwrap();
+        let summary: Vec<(String, bool)> = pool
+            .iter()
+            .map(|account| (account.email.clone().unwrap(), account.backup))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("a@p.iam.gserviceaccount.com".to_string(), false),
+                ("b@q.iam.gserviceaccount.com".to_string(), true),
+            ]
+        );
+        // A backup folder that is gone does not stop the main accounts.
+        let pool = load_account_pool(main.to_str().unwrap(), Some("/no/such/folder")).unwrap();
+        assert_eq!(pool.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
