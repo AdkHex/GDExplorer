@@ -122,18 +122,25 @@ link can read it, so it holds only the status and the salted hash.
   the gist stays on the "Connect" screen. After one successful fetch the sticky
   rules above apply, so a copy that once read "no password" keeps working
   offline.
-- The password, once accepted, is remembered offline and across updates: the
-  app keeps `access.id` in the OS credential store (service
-  `com.ionicboy.gdexplorer`, account `access`): Windows Credential Manager or the
-  macOS Keychain. It also keeps it in the file `access-id` in the app data
-  folder, because some Windows servers refuse Credential Manager entries (policy
-  "Network access: Do not allow storage of passwords and credentials for network
-  authentication"). Without the file, v0.2.33 asked on every start on such a
-  server. Either place is enough. Both are per OS user, so every account on a
-  shared machine is asked separately. A new password has a new id, so everyone
-  is asked again. If neither place can keep it, the password still opens the
-  app for that run, and the log says why ("access: cannot remember the
-  password: …").
+- The password, once accepted, is remembered offline and across updates, and
+  checked against the document's hash on every start - so only the password
+  itself unlocks the app. The app keeps it in the OS credential store (service
+  `com.ionicboy.gdexplorer`, account `access-password`): Windows Credential
+  Manager or the macOS Keychain. When the credential store refuses it (some
+  Windows servers, policy "Network access: Do not allow storage of passwords
+  and credentials for network authentication"), it goes into the file
+  `access-key` in the app data folder instead, encrypted for the OS user with
+  DPAPI on Windows and readable by the owner only elsewhere. Either place is
+  enough. Both are per OS user, so every account on a shared machine is asked
+  separately. A new password is asked of everyone again; the same password
+  re-issued with a new salt is not. If neither place can keep it, the password
+  still opens the app for that run, and the log says why ("access: cannot
+  remember the password: …").
+- Versions up to v0.2.36 remembered only the public `access.id` (credential
+  store account `access`, file `access-id`). Writing that id into the file
+  unlocked the app without the password, so it is no longer read: after the
+  update every user enters the password once more. The old `access-id` file is
+  deleted on start.
 
 ## Per-user Windows install
 
@@ -225,12 +232,12 @@ node scripts/gdexplorer-status.mjs password --off --no-publish
 without it the command publishes to the real gist (only `--serve` implies
 `--no-publish`). The debug app shares its data folder and credential store entry
 with an installed copy, so clean up afterwards: delete `service-status.json`
-and `access-id` from the data folder and the stored id
-(macOS: `security delete-generic-password -s com.ionicboy.gdexplorer -a access`;
+and `access-key` from the data folder and the stored password
+(macOS: `security delete-generic-password -s com.ionicboy.gdexplorer -a access-password`;
 Windows: Control Panel > Credential Manager > Windows Credentials, the entry
-naming `com.ionicboy.gdexplorer`). To see whether the id is stored on macOS
+naming `com.ionicboy.gdexplorer`). To see whether it is stored on macOS
 without a Keychain prompt, leave out `-w`:
-`security find-generic-password -s com.ionicboy.gdexplorer -a access`.
+`security find-generic-password -s com.ionicboy.gdexplorer -a access-password`.
 
 Automated tests:
 
@@ -247,10 +254,9 @@ cargo test --manifest-path src-tauri/Cargo.toml service_lock   # the upload engi
 - A copy that never reaches GitHub keeps its last known state; one that never
   reached it at all stays on the "Connect" screen (`requireAccess`).
 - This keeps honest users and other accounts out; it is not DRM. Someone with
-  enough effort can bypass any client-side check. In particular the remembered
-  value is the public `access.id`: a user who digs the gist URL out of the
-  binary could write that id into their own credential store entry and skip the
-  prompt.
+  enough effort can bypass any client-side check, for example by patching the
+  binary. Copying the public `access.id` into the app's storage no longer
+  unlocks anything: only the password does.
 - The wrong-password throttle is per app run; restarting the app resets it
   (each attempt still costs a full PBKDF2 run).
 - Unsigned macOS builds may show a Keychain "allow access" prompt after an

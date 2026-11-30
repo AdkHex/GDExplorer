@@ -330,9 +330,7 @@ async fn password_wrong_right_restart_change_off() {
     let state = app.unlock(first_password).expect("right password");
     assert!(!state.locked);
     assert_eq!(app.ensure_unlocked(), Ok(()));
-    let first_id = store.get().expect("id stored");
-    assert_eq!(first_id.len(), 16);
-    assert_ne!(first_id, first_password);
+    assert_eq!(store.get().as_deref(), Some(first_password));
     drop(app);
 
     // restart: no prompt, even before the first check
@@ -345,7 +343,7 @@ async fn password_wrong_right_restart_change_off() {
     assert_eq!(app.check_now().await.reason, Some(LockReason::Access));
     assert_eq!(app.unlock(first_password), Err(WRONG_PASSWORD.to_string()));
     assert!(!app.unlock(second_password).unwrap().locked);
-    assert_ne!(store.get(), Some(first_id));
+    assert_eq!(store.get().as_deref(), Some(second_password));
 
     // --off: no prompt, also for a user who never entered it
     server.serve(&ok());
@@ -604,20 +602,16 @@ async fn a_refusing_credential_store_still_remembers_the_password() {
 #[tokio::test]
 async fn a_stale_credential_store_entry_does_not_hide_the_new_password() {
     let (old, new) = ("the old passphrase here", "the new passphrase here");
-    let old_id = access_block(old, &[8; 16])["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let server = Server::start(Reply::Json(
         with_access(ok(), access_block(new, &[9; 16])).to_string(),
     ))
     .await;
     let dir = TempDir::new("stale-store");
     let file = dir.0.join("access-id");
-    // The credential store still has the old password's id and refuses the new one.
+    // The credential store still has the old password and refuses the new one.
     let backed = || -> Box<dyn AccessStore> {
         Box::new(FileBackedAccess {
-            primary: RefusingStore(vec![old_id.clone()]),
+            primary: RefusingStore(vec![old.to_string()]),
             file: file.clone(),
         })
     };
@@ -627,6 +621,51 @@ async fn a_stale_credential_store_entry_does_not_hide_the_new_password() {
     drop(app);
     let restarted = core_with(Some(server.url()), &dir, backed(), true);
     assert!(!restarted.is_locked());
+}
+
+#[tokio::test]
+async fn the_public_access_id_alone_does_not_unlock() {
+    // The id is derived from the status document anyone can read. Older
+    // versions remembered only the id, so writing it into the remembered
+    // access file opened the app without the password.
+    let password = "correct horse battery staple";
+    let access = access_block(password, &[11; 16]);
+    let id = access["id"].as_str().unwrap().to_string();
+    let server = Server::start(Reply::Json(with_access(ok(), access).to_string())).await;
+    let dir = TempDir::new("public-id");
+    let store = MemoryAccessStore::default();
+    store.save(&id).unwrap();
+    let file = dir.0.join("access-key");
+    std::fs::write(&file, &id).unwrap();
+    let app = core_with(
+        Some(server.url()),
+        &dir,
+        Box::new(FileBackedAccess {
+            primary: store,
+            file,
+        }),
+        true,
+    );
+    assert_eq!(app.check_now().await.reason, Some(LockReason::Access));
+    assert!(!app.unlock(password).unwrap().locked);
+}
+
+#[tokio::test]
+async fn a_remembered_password_survives_a_new_salt() {
+    // The owner re-issues the same password with a new salt: whoever
+    // entered it before is not asked again.
+    let password = "correct horse battery staple";
+    let server = Server::start(Reply::Json(
+        with_access(ok(), access_block(password, &[12; 16])).to_string(),
+    ))
+    .await;
+    let dir = TempDir::new("resalted");
+    let store = MemoryAccessStore::default();
+    let app = core(Some(server.url()), &dir, &store, true);
+    app.check_now().await;
+    assert!(!app.unlock(password).unwrap().locked);
+    server.serve(&with_access(ok(), access_block(password, &[13; 16])));
+    assert!(!app.check_now().await.locked);
 }
 
 #[tokio::test]

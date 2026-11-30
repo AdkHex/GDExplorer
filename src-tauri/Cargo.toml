@@ -55,12 +55,14 @@ tauri-plugin-updater = "2"
 
 # Calls Windows directly instead of shelling out to PowerShell: physical memory
 # (`upload::memory`), the completion beep, and the elevated registry write in
-# `send_buffer`. Antivirus heuristics treat hidden PowerShell as malware.
+# `send_buffer`. Antivirus heuristics treat hidden PowerShell as malware. DPAPI
+# (`Security_Cryptography`) protects the remembered access password.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Registry",
+  "Win32_Security_Cryptography",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Shell",

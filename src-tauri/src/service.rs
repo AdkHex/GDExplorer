@@ -25,11 +25,18 @@ const BAKED: &str = include_str!("../remote-status.json");
 /// Emitted with a `ServiceLock` whenever the state changes.
 pub const EVENT: &str = "service-lock-changed";
 
-/// Credential store entry: service = bundle identifier, account = this.
-const KEYRING_ACCOUNT: &str = "access";
+/// Credential store entry: service = bundle identifier, account = this. The
+/// entry holds the accepted password. Earlier versions kept the public access
+/// id under "access", which is no longer read.
+const KEYRING_ACCOUNT: &str = "access-password";
 
-/// The same id, kept in the app data folder. See `KeyringAccess`.
-const ACCESS_FILE: &str = "access-id";
+/// The password, protected for this OS user, kept in the app data folder when
+/// the credential store refuses it. See `KeyringAccess`.
+const ACCESS_FILE: &str = "access-key";
+
+/// What earlier versions kept in the app data folder: the public access id,
+/// which unlocked the app for anyone who wrote it there.
+const LEGACY_ACCESS_FILE: &str = "access-id";
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -99,9 +106,10 @@ fn data_dir(app: &AppHandle) -> PathBuf {
 /// access: Do not allow storage of passwords and credentials for network
 /// authentication", under which Credential Manager refuses the entry, and the
 /// password was then asked on every start. So `init` backs it with a file in
-/// the user's app data folder (`FileBackedAccess`). What is kept is the access
-/// id, which is derived from the public gist, so the file holds nothing
-/// secret; like the credential store it lives in the user's own profile.
+/// the user's app data folder (`FileBackedAccess`), protected for this OS
+/// user. What is kept is the password, checked against the document's hash on
+/// every start: the access id alone, which anyone can read from the public
+/// document, unlocks nothing.
 struct KeyringAccess {
     service: String,
 }
@@ -109,7 +117,7 @@ struct KeyringAccess {
 impl AccessStore for KeyringAccess {
     fn load(&self) -> Vec<String> {
         match keyring::Entry::new(&self.service, KEYRING_ACCOUNT).and_then(|e| e.get_password()) {
-            Ok(id) => vec![id],
+            Ok(secret) => vec![secret],
             Err(keyring::Error::NoEntry) => Vec::new(),
             Err(e) => {
                 log::warn!("access: cannot read the credential store: {e}");
@@ -118,9 +126,9 @@ impl AccessStore for KeyringAccess {
         }
     }
 
-    fn save(&self, id: &str) -> Result<(), String> {
+    fn save(&self, secret: &str) -> Result<(), String> {
         keyring::Entry::new(&self.service, KEYRING_ACCOUNT)
-            .and_then(|e| e.set_password(id))
+            .and_then(|e| e.set_password(secret))
             .map_err(|e| format!("credential store refused the entry: {e}"))
     }
 }
@@ -128,6 +136,7 @@ impl AccessStore for KeyringAccess {
 /// Builds the switch from the baked config and the stored document, before the
 /// window can ask for anything, and starts polling in the background.
 pub fn init(app: &AppHandle) -> Arc<ServiceCore> {
+    let _ = std::fs::remove_file(data_dir(app).join(LEGACY_ACCESS_FILE));
     let baked = baked();
     let url = status_url(&baked);
     let core = ServiceCore::new(

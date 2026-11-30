@@ -8,8 +8,14 @@
 //!
 //! The same document can carry an `access` block, a salted PBKDF2-SHA256 hash
 //! of a password. Each OS user then has to enter the password once; the app
-//! remembers it by keeping `access.id` in the OS credential store, so a new
-//! password (new salt, new id) asks everyone again.
+//! remembers the password itself (OS credential store, or a file protected
+//! for this OS user) and checks it against the document's hash on every
+//! start, so a new password asks everyone again.
+//!
+//! It used to remember only `access.id`. That id is derived from the public
+//! document, so writing it into the remembered-access file unlocked the app
+//! without the password. A remembered value now unlocks only if it *is* the
+//! password.
 //!
 //! Fail-open and sticky: a failed fetch or an unreadable document changes
 //! nothing, and the last good document is kept on disk, so a lock survives
@@ -341,15 +347,15 @@ fn is_loopback(u: &url::Url) -> bool {
 
 // ------------------------------------------------------------------ credential store
 
-/// Where the accepted access id is kept, per OS user, so every account on a
-/// shared machine is asked separately. The app uses the OS credential store
-/// plus a file in the user's app data folder (`service::RememberedAccess`).
+/// Where the accepted password is kept, per OS user, so every account on a
+/// shared machine is asked separately. The app uses the OS credential store,
+/// backed by a protected file in the user's app data folder.
 pub trait AccessStore: Send + Sync {
-    /// Every id remembered here. More than one when the places it is kept in
-    /// disagree (one of them failed to take the latest).
+    /// Every password remembered here. More than one when the places it is
+    /// kept in disagree (one of them failed to take the latest).
     fn load(&self) -> Vec<String>;
     /// Ok when at least one place took it.
-    fn save(&self, id: &str) -> Result<(), String>;
+    fn save(&self, secret: &str) -> Result<(), String>;
 }
 
 /// In-memory store for tests.
@@ -374,9 +380,10 @@ impl AccessStore for MemoryAccessStore {
 }
 
 /// An `AccessStore` (the OS credential store in the app) backed by a file in
-/// the user's app data folder. Each counts on its own: an id is remembered if
-/// either place took it, and a place that failed to take the latest id cannot
-/// hide it. See `service::KeyringAccess` for why the file is needed.
+/// the user's app data folder, used when the credential store refuses the
+/// entry (Windows servers that forbid storing credentials). Both are read, so
+/// a place holding an older password cannot hide the latest one. See
+/// `service::KeyringAccess`.
 pub struct FileBackedAccess<P: AccessStore> {
     pub primary: P,
     pub file: PathBuf,
@@ -384,48 +391,159 @@ pub struct FileBackedAccess<P: AccessStore> {
 
 impl<P: AccessStore> AccessStore for FileBackedAccess<P> {
     fn load(&self) -> Vec<String> {
-        let mut ids = self.primary.load();
-        if let Some(id) = read_access_file(&self.file) {
-            if !ids.contains(&id) {
-                ids.push(id);
+        let mut secrets = self.primary.load();
+        if let Some(secret) = read_access_file(&self.file) {
+            if !secrets.contains(&secret) {
+                secrets.push(secret);
             }
         }
-        ids
+        secrets
     }
 
-    fn save(&self, id: &str) -> Result<(), String> {
-        let primary = self.primary.save(id);
-        let file = write_access_file(&self.file, id);
-        if let Err(e) = &primary {
-            log::warn!("access: {e}; kept in {} instead", self.file.display());
-        }
-        match (primary, file) {
-            (Err(a), Err(b)) => Err(format!("{a}; {b}")),
-            _ => Ok(()),
+    fn save(&self, secret: &str) -> Result<(), String> {
+        match self.primary.save(secret) {
+            Ok(()) => {
+                // The credential store has it; an older copy in the file
+                // would only be checked for nothing on every start.
+                let _ = std::fs::remove_file(&self.file);
+                Ok(())
+            }
+            Err(primary) => {
+                log::warn!("access: {primary}; kept in {} instead", self.file.display());
+                write_access_file(&self.file, secret).map_err(|file| format!("{primary}; {file}"))
+            }
         }
     }
 }
 
-fn is_access_id(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
+/// Marks the current file format: the password, protected for this OS user.
+const ACCESS_FILE_PREFIX: &str = "v2:";
 
-/// The access id kept in a file, when there is a valid one.
+/// The password kept in a file, when there is one this OS user can read.
+/// Anything else - including the bare access id earlier versions wrote - is
+/// ignored.
 pub fn read_access_file(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
-    let id = text.trim().to_ascii_lowercase();
-    is_access_id(&id).then_some(id)
+    let encoded = text.trim().strip_prefix(ACCESS_FILE_PREFIX)?;
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let bytes = unprotect(&sealed).ok()?;
+    String::from_utf8(bytes).ok().filter(|s| !s.is_empty())
 }
 
-/// Keeps the access id in a file (write, then rename into place).
-pub fn write_access_file(path: &Path, id: &str) -> Result<(), String> {
+/// Keeps the password in a file, protected for this OS user (write, then
+/// rename into place).
+pub fn write_access_file(path: &Path, secret: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    let sealed = protect(secret.as_bytes())?;
+    let text = format!(
+        "{ACCESS_FILE_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(sealed)
+    );
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, id)
+    write_private(&tmp, text.as_bytes())
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes a file only its owner can read.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
+}
+
+/// Encrypts `data` for the current Windows user (DPAPI): another account on
+/// the machine cannot read it, and neither can a copy taken elsewhere.
+#[cfg(windows)]
+fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, true)
+}
+
+#[cfg(windows)]
+fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, false)
+}
+
+/// Elsewhere the file sits in the user's own profile, readable by them alone
+/// (`write_private`), and only when the credential store refused the entry.
+#[cfg(not(windows))]
+fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(data.to_vec())
+}
+
+#[cfg(not(windows))]
+fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(data.to_vec())
+}
+
+#[cfg(windows)]
+fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(data.len()).map_err(|_| "access: data too large".to_string())?,
+        pbData: data.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    // SAFETY: `input` points at `data`, which outlives the call and is only
+    // read; every optional pointer is null; `output` is written by the call
+    // and its buffer is freed with LocalFree once copied.
+    let ok = unsafe {
+        if seal {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if ok == 0 || output.pbData.is_null() {
+        return Err(format!("access: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: on success `output` describes a buffer of `cbData` bytes that
+    // the system allocated for us.
+    let bytes = unsafe {
+        let copied = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        LocalFree(output.pbData.cast());
+        copied
+    };
+    Ok(bytes)
 }
 
 // ------------------------------------------------------------------ runtime state
@@ -458,8 +576,11 @@ struct Shared {
     doc: Option<StatusDoc>,
     fetched_at: Option<i64>,
     last_error: Option<String>,
-    /// Access ids this OS user has unlocked with.
+    /// Access ids this OS user has unlocked with: verified against a
+    /// remembered password, or entered this run.
     granted: Vec<String>,
+    /// Passwords this OS user has entered before, from the store.
+    remembered: Vec<String>,
     checking: bool,
     failures: u32,
     blocked_until: Option<Instant>,
@@ -543,7 +664,7 @@ impl ServiceCore {
     pub fn new(cfg: ServiceConfig, store: Box<dyn AccessStore>) -> Arc<Self> {
         let mut shared = Shared::default();
         if cfg.url.is_some() {
-            shared.granted = store.load();
+            shared.remembered = store.load();
             if let Some((doc, at)) = read_persisted(&cfg.state_file) {
                 shared.doc = Some(doc);
                 shared.fetched_at = Some(at);
@@ -562,6 +683,9 @@ impl ServiceCore {
             started: AtomicBool::new(false),
             listener: Mutex::new(None),
         };
+        // Before the first state is worked out, so a remembered password
+        // holds from the first instant.
+        core.refresh_grants();
         let state = core.state();
         if state.locked {
             log::warn!("remote status: locked at startup ({:?})", state.reason);
@@ -572,6 +696,32 @@ impl ServiceCore {
 
     fn shared(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Grants the current document's access when a remembered password
+    /// matches its hash. PBKDF2 takes a fraction of a second, so it runs only
+    /// when the document asks for a password not yet granted, and outside the
+    /// lock.
+    fn refresh_grants(&self) {
+        let (spec, remembered) = {
+            let sh = self.shared();
+            let Some(spec) = sh.doc.as_ref().and_then(|d| d.access.clone()) else {
+                return;
+            };
+            if sh.granted.contains(&spec.id) || sh.remembered.is_empty() {
+                return;
+            }
+            (spec, sh.remembered.clone())
+        };
+        if remembered
+            .iter()
+            .any(|secret| verify_password(&spec, secret))
+        {
+            let mut sh = self.shared();
+            if !sh.granted.contains(&spec.id) {
+                sh.granted.push(spec.id);
+            }
+        }
     }
 
     fn reason(&self, sh: &Shared) -> Option<LockReason> {
@@ -670,6 +820,7 @@ impl ServiceCore {
             sh.fetched_at = Some(now);
             sh.last_error = None;
         }
+        self.refresh_grants();
         self.publish();
     }
 
@@ -799,7 +950,8 @@ impl ServiceCore {
 
     /// Check the access password. PBKDF2 with 600k rounds takes a noticeable
     /// fraction of a second, so callers run this off the main thread. The
-    /// password is never stored or logged; only the id goes to the store.
+    /// password is never logged; an accepted one goes to the store, which
+    /// keeps it for this OS user only.
     pub fn unlock(&self, password: &str) -> Result<ServiceLock, String> {
         let spec = {
             let sh = self.shared();
@@ -824,6 +976,9 @@ impl ServiceCore {
                 sh.failures = 0;
                 sh.blocked_until = None;
                 sh.granted.push(spec.id.clone());
+                if !sh.remembered.iter().any(|known| known == password) {
+                    sh.remembered.push(password.to_string());
+                }
             } else {
                 sh.failures += 1;
                 if sh.failures >= FREE_ATTEMPTS {
@@ -836,7 +991,7 @@ impl ServiceCore {
             log::info!("access: password accepted");
             // If nothing could keep it, the password still holds for this run
             // and is asked again next time.
-            match self.store.save(&spec.id) {
+            match self.store.save(password) {
                 Ok(()) => log::info!("access: remembered for this user"),
                 Err(e) => log::warn!("access: cannot remember the password: {e}"),
             }
@@ -1071,18 +1226,24 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let file = dir.join("nested").join("access-id");
+        let file = dir.join("nested").join("access-key");
         assert_eq!(read_access_file(&file), None, "missing file");
-        write_access_file(&file, ID_1K).unwrap();
-        assert_eq!(read_access_file(&file).as_deref(), Some(ID_1K));
+        write_access_file(&file, PASSWORD).unwrap();
+        assert_eq!(read_access_file(&file).as_deref(), Some(PASSWORD));
         assert!(!file.with_extension("tmp").exists());
-        for junk in ["", "not an id", "31ee27f8fc8c671", "31ee27f8fc8c671bz"] {
+        // The public id an older version wrote - or anyone can copy out of
+        // the status document - is not a remembered password.
+        for junk in ["", "not an id", ID_1K, "v2:", "v2:!!!"] {
             std::fs::write(&file, junk).unwrap();
             assert_eq!(read_access_file(&file), None, "{junk:?}");
         }
-        // hand-edited: whitespace and capitals are fine
-        std::fs::write(&file, format!(" {}\r\n", ID_1K.to_uppercase())).unwrap();
-        assert_eq!(read_access_file(&file).as_deref(), Some(ID_1K));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write_access_file(&file, PASSWORD).unwrap();
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "readable by its owner only");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
