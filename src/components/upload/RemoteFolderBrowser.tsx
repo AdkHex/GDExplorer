@@ -190,6 +190,13 @@ function BrowserBody({
   const [tree, setTree] = useState<TreeState>(INITIAL_TREE)
   const [location, setLocation] = useState<Location>({ trail: [] })
   const [selected, setSelected] = useState<RemoteFolder | null>(null)
+  // The path of a folder picked from search results. It used to be built
+  // from whatever folder the tree had open, so a match in another drive was
+  // labelled with the wrong drive and parent folders.
+  const [searchPick, setSearchPick] = useState<{
+    id: string
+    segments: string[]
+  } | null>(null)
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [searchResult, setSearchResult] = useState<SearchResult | null>(null)
@@ -341,6 +348,7 @@ function BrowserBody({
 
   const selectedSegments = useMemo(() => {
     if (!selected) return []
+    if (searchPick?.id === selected.id) return searchPick.segments
     const trailIds = location.trail.map(folder => folder.id)
     // A folder picked from the contents pane is one level below the trail.
     if (trailIds.includes(selected.id)) {
@@ -349,7 +357,7 @@ function BrowserBody({
         .map(folder => folder.name)
     }
     return [...location.trail.map(folder => folder.name), selected.name]
-  }, [location.trail, selected])
+  }, [location.trail, searchPick, selected])
 
   const selectedPath = selectedSegments.length
     ? selectedSegments.join(' / ')
@@ -480,7 +488,14 @@ function BrowserBody({
             isSearching={isSearching}
             result={searchResult}
             selectedId={selected?.id ?? null}
-            onSelect={setSelected}
+            onSelect={(folder, driveName) => {
+              setSelected(folder)
+              // Search knows the drive but not the folders in between.
+              setSearchPick({
+                id: folder.id,
+                segments: [driveName, '…', folder.name],
+              })
+            }}
           />
         ) : (
           <ContentsPane
@@ -698,7 +713,7 @@ function SearchResults({
   isSearching: boolean
   result: SearchResult | null
   selectedId: string | null
-  onSelect: (folder: RemoteFolder) => void
+  onSelect: (folder: RemoteFolder, driveName: string) => void
 }) {
   if (isSearching && !result) {
     return (
@@ -750,7 +765,7 @@ function SearchResults({
           <button
             key={`${group.drive.id}:${folder.id}`}
             type="button"
-            onClick={() => onSelect(folder)}
+            onClick={() => onSelect(folder, group.drive.name)}
             className={cn(
               'grid h-9 w-full grid-cols-[1fr_200px] items-center gap-3 border-b border-border/40 px-3 text-left text-sm',
               'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50',
