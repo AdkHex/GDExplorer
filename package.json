@@ -1,7 +1,7 @@
 {
   "name": "gdexplorer",
   "private": true,
-  "version": "0.2.37",
+  "version": "0.2.38",
   "packageManager": "pnpm@10.25.0",
   "type": "module",
   "author": "Danny Smith",
