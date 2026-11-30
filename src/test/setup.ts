@@ -1,6 +1,48 @@
 import '@testing-library/jest-dom'
 import { vi } from 'vitest'
 
+/**
+ * Node 25 and later define their own `localStorage`, which is undefined
+ * unless Node is started with `--localstorage-file`, and it shadows jsdom's.
+ * CI installs the current LTS, so once that became Node 26 every store
+ * persisted to localStorage failed with "Cannot read properties of undefined
+ * (reading 'setItem')" - and the failing checks stopped the release. The
+ * tests get a plain in-memory storage whenever the one present is unusable.
+ */
+function memoryStorage(): Storage {
+  const data = new Map<string, string>()
+  return {
+    get length() {
+      return data.size
+    },
+    clear: () => data.clear(),
+    getItem: key => data.get(key) ?? null,
+    key: index => [...data.keys()][index] ?? null,
+    removeItem: key => {
+      data.delete(key)
+    },
+    setItem: (key, value) => {
+      data.set(key, String(value))
+    },
+  }
+}
+
+for (const name of ['localStorage', 'sessionStorage'] as const) {
+  let usable = false
+  try {
+    usable = typeof globalThis[name]?.setItem === 'function'
+  } catch {
+    usable = false
+  }
+  if (!usable) {
+    Object.defineProperty(globalThis, name, {
+      value: memoryStorage(),
+      configurable: true,
+      writable: true,
+    })
+  }
+}
+
 // Mock ResizeObserver for libraries like react-resizable-panels
 class ResizeObserverMock {
   observe() {
